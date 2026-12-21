@@ -1,0 +1,1893 @@
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+  AABB,
+  ActiveSabotage,
+  AppScreen,
+  AssignedTask,
+  LabelProjection,
+  LobbyRules,
+  MapId,
+  PlayerState,
+  VictimBody,
+} from './types';
+import { LOBBY_BOUNDS, LOBBY_COLLIDERS, MAPS, getRoomNameAt } from './maps';
+import { moveWithCollisions } from './rules';
+import { createProceduralTextures, ProceduralTextureSet, renderLobbyBlackboard } from './textures';
+import {
+  buildBasketballHoop,
+  buildCherryTree,
+  buildClassroomSlidingDoor,
+  buildClassroomTrashAndBroom,
+  buildDetailedLockerBank,
+  buildEmergencyPedestal,
+  buildFluorescentFixture,
+  buildHangingRoomSign,
+  buildSchoolDeskSet,
+  buildSpeakerBox,
+  buildStudentCharacter,
+  buildTaskMarker,
+  buildTeacherPodium,
+  buildVictimEssayProp,
+  buildWallLightSwitch,
+  StudentRig,
+} from './models';
+import { schoolAudio } from './audio';
+
+export interface EngineCallbacks {
+  onLocalMove: (x: number, z: number, yaw: number, moving: boolean, roomName: string) => void;
+  onLabelsUpdate: (labels: LabelProjection[]) => void;
+  onQuickAction: (key: 'task' | 'report' | 'kill' | 'emergency' | 'photo') => void;
+  onPointerLockChange?: (locked: boolean) => void;
+  onFaceViewChange?: (active: boolean) => void;
+}
+
+export interface EngineRenderSnapshot {
+  screen: AppScreen;
+  rules: LobbyRules;
+  countdown: number | null;
+  players: PlayerState[];
+  localPlayerId: string;
+  myTasks: AssignedTask[];
+  victims: VictimBody[];
+  sabotage: ActiveSabotage | null;
+  isNight: boolean;
+  editingBlackboard: boolean;
+  cameraSensitivity: number;
+  allowMovement: boolean;
+  isWolfLocal?: boolean;
+}
+
+// Pre-allocated scratch vectors to avoid GC inside requestAnimationFrame
+const _v3 = new THREE.Vector3();
+const _v3b = new THREE.Vector3();
+const _camTarget = new THREE.Vector3();
+const _camPos = new THREE.Vector3();
+
+function detectSoftwareGl(): boolean {
+  try {
+    const c = document.createElement('canvas');
+    const gl = c.getContext('webgl2') || c.getContext('webgl');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param) || '');
+    (gl as WebGL2RenderingContext).getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return false;
+  }
+}
+
+export class SchoolGameEngine {
+  private container: HTMLElement;
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private textures: ProceduralTextureSet;
+  private worldGroup = new THREE.Group();
+  private actorsGroup = new THREE.Group();
+  private dynamicGroup = new THREE.Group();
+  private particlesGroup = new THREE.Group();
+  private isSoftwareGl: boolean;
+  private frameId = 0;
+  private disposed = false;
+
+  // Lights
+  private hemiLight: THREE.HemisphereLight;
+  private keyLight: THREE.DirectionalLight;
+  private fillLight: THREE.DirectionalLight;
+  private playerLamp: THREE.PointLight;
+  private ceilingLights: THREE.MeshBasicMaterial[] = [];
+  private lightShafts: THREE.Mesh[] = [];
+  private curtains: THREE.Mesh[] = [];
+  private dustPoints: THREE.Points | null = null;
+  private sakuraPoints: THREE.Points | null = null;
+
+  // Dynamic maps & actors
+  private currentEnvKey = '';
+  private lastBoardSig = '';
+  private actors: Map<
+    string,
+    { rig: StudentRig; sig: string; walkPhase: number; nextBlinkAt: number; blinkUntil: number }
+  > = new Map();
+  private taskMeshes: Map<string, THREE.Group> = new Map();
+  private victimMeshes: Map<string, THREE.Group> = new Map();
+  private sabotageMeshes: Map<string, THREE.Group> = new Map();
+  private doorMeshes: Map<string, { group: THREE.Group; width: number }> = new Map();
+
+  // FPS Camera & Pointer Lock input
+  private camYaw = 0; // 0 = looking along -Z (toward blackboard)
+  private camPitch = -0.05; // positive = up, negative = down
+  private pointerLocked = false;
+  private faceInspectMode = false;
+  private touchDragging = false;
+  private activeTouchId: number | null = null;
+  private lastTouchX = 0;
+  private lastTouchY = 0;
+  private keys = new Set<string>();
+  private joyVec = { x: 0, y: 0 };
+  private localPos = { x: 0, z: 3.9, yaw: Math.PI };
+  private bobPhase = 0;
+  private footstepAccum = 0;
+  private lastTime = performance.now();
+  private elapsed = 0;
+  private labelAccum = 0;
+  private moveReportAccum = 0;
+  private snap: EngineRenderSnapshot;
+  private callbacks: EngineCallbacks;
+  private resizeObserver: ResizeObserver | null = null;
+
+  constructor(container: HTMLElement, initialSnap: EngineRenderSnapshot, callbacks: EngineCallbacks) {
+    this.container = container;
+    this.snap = initialSnap;
+    this.callbacks = callbacks;
+    this.isSoftwareGl = detectSoftwareGl();
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0xc9886e);
+    this.scene.fog = new THREE.FogExp2(0xc9886e, 0.024);
+
+    const w = Math.max(1, container.clientWidth);
+    const h = Math.max(1, container.clientHeight);
+    this.camera = new THREE.PerspectiveCamera(50, w / h, 0.2, 160);
+    this.camera.position.set(0.5, 2.55, 5.1);
+    this.camera.lookAt(-0.4, 1.85, -3.5);
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: !this.isSoftwareGl,
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: false,
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.14;
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.setSize(w, h);
+    container.innerHTML = '';
+    container.appendChild(this.renderer.domElement);
+
+    // Zero-dependency procedural studio environment reflections
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmrem.dispose();
+
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    this.textures = createProceduralTextures(maxAniso);
+
+    // Lighting rig: Golden-hour sunset key + cool sky/warm ground hemisphere + soft fill
+    this.hemiLight = new THREE.HemisphereLight(0xf6c6a2, 0x5c5368, 0.92);
+    this.scene.add(this.hemiLight);
+
+    this.keyLight = new THREE.DirectionalLight(0xffcb94, 1.85);
+    this.keyLight.position.set(-14, 12, 10);
+    this.keyLight.castShadow = !this.isSoftwareGl;
+    this.keyLight.shadow.mapSize.set(1024, 1024);
+    this.keyLight.shadow.camera.near = 1;
+    this.keyLight.shadow.camera.far = 65;
+    const d = 24;
+    this.keyLight.shadow.camera.left = -d;
+    this.keyLight.shadow.camera.right = d;
+    this.keyLight.shadow.camera.top = d;
+    this.keyLight.shadow.camera.bottom = -d;
+    this.keyLight.shadow.bias = -0.0005;
+    this.keyLight.shadow.normalBias = 0.025;
+    this.scene.add(this.keyLight);
+
+    this.fillLight = new THREE.DirectionalLight(0x8aa1c4, 0.55);
+    this.fillLight.position.set(12, 8, -10);
+    this.scene.add(this.fillLight);
+
+    // Warm flashlight/lamp following local player in night/blackout
+    this.playerLamp = new THREE.PointLight(0xffe6b8, 0, 14, 1.6);
+    this.playerLamp.position.set(0, 2.6, 0);
+    this.scene.add(this.playerLamp);
+
+    this.scene.add(this.worldGroup, this.actorsGroup, this.dynamicGroup, this.particlesGroup);
+
+    this.ensureEnvironment();
+    this.bindEvents();
+
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
+
+    this.tick();
+  }
+
+  public updateSnapshot(next: EngineRenderSnapshot) {
+    const prevScreen = this.snap.screen;
+    this.snap = next;
+
+    // Reset local spawn coordinate smoothly when switching between lobby and game map
+    if (prevScreen !== next.screen) {
+      this.faceInspectMode = false;
+      this.callbacks.onFaceViewChange?.(false);
+      if (next.screen === 'lobby') {
+        this.localPos = { x: 0, z: 3.9, yaw: Math.PI };
+        this.camYaw = 0;
+        this.camPitch = -0.04;
+      } else if (next.screen === 'playing' && (prevScreen === 'lobby' || prevScreen === 'gameover')) {
+        const map = MAPS[next.rules.mapId];
+        const lp = next.players.find((p) => p.id === next.localPlayerId);
+        this.localPos = {
+          x: lp ? lp.x : map.spawnCenter.x,
+          z: lp ? lp.z : map.spawnCenter.z + 2,
+          yaw: Math.PI,
+        };
+        this.camYaw = 0;
+        this.camPitch = -0.04;
+      }
+    }
+
+    // Automatically release pointer lock when opening menus, modals, or blackboard
+    const canLockNow =
+      (next.screen === 'lobby' || next.screen === 'playing') &&
+      next.allowMovement &&
+      !next.editingBlackboard;
+    if (!canLockNow && document.pointerLockElement === this.renderer.domElement) {
+      try {
+        document.exitPointerLock?.();
+      } catch {
+        // Ignore browser refusal
+      }
+    }
+
+    this.ensureEnvironment();
+    this.updateBlackboardIfNeeded();
+    this.syncActors();
+    this.syncDynamicMarkers();
+    this.updateAtmosphere();
+  }
+
+  public toggleFaceInspectMode(): boolean {
+    this.faceInspectMode = !this.faceInspectMode;
+    this.callbacks.onFaceViewChange?.(this.faceInspectMode);
+    return this.faceInspectMode;
+  }
+
+  public requestFpsLock() {
+    if (
+      (this.snap.screen !== 'lobby' && this.snap.screen !== 'playing') ||
+      !this.snap.allowMovement ||
+      this.snap.editingBlackboard
+    ) {
+      return;
+    }
+    try {
+      const fn = this.renderer.domElement.requestPointerLock as (() => Promise<void> | void) | undefined;
+      const res = fn?.call(this.renderer.domElement);
+      if (res && typeof (res as Promise<void>).catch === 'function') {
+        (res as Promise<void>).catch(() => {
+          // Silently ignore iframe / headless rejections
+        });
+      }
+    } catch {
+      // Silently ignore pointer lock refusal
+    }
+  }
+
+  public setJoystick(x: number, y: number) {
+    this.joyVec.x = x;
+    this.joyVec.y = y;
+  }
+
+  public setLocalPosition(x: number, z: number, yaw = 0) {
+    this.localPos.x = x;
+    this.localPos.z = z;
+    this.localPos.yaw = yaw;
+  }
+
+  public getLocalPosition() {
+    return { ...this.localPos };
+  }
+
+  /** Capture 320x180 compressed JPEG directly from the live 3D canvas for Newspaper Club! */
+  public capturePhotoDataUrl(): string {
+    this.renderer.render(this.scene, this.camera);
+    const tmp = document.createElement('canvas');
+    tmp.width = 320;
+    tmp.height = 180;
+    const ctx = tmp.getContext('2d')!;
+    ctx.drawImage(this.renderer.domElement, 0, 0, 320, 180);
+    // Subtle retro polaroid film timestamp watermark
+    ctx.fillStyle = 'rgba(245, 206, 82, 0.9)';
+    ctx.font = '600 11px monospace';
+    ctx.fillText('PRESS · AFTER SCHOOL', 10, 170);
+    return tmp.toDataURL('image/jpeg', 0.52);
+  }
+
+  private clearGroup(group: THREE.Group) {
+    while (group.children.length > 0) {
+      const child = group.children[0];
+      group.remove(child);
+      child.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          const m = obj as THREE.Mesh;
+          m.geometry.dispose();
+          if (Array.isArray(m.material)) {
+            m.material.forEach((mat) => {
+              if (!this.isSharedTextureMat(mat)) mat.dispose();
+            });
+          } else if (m.material && !this.isSharedTextureMat(m.material)) {
+            m.material.dispose();
+          }
+        }
+      });
+    }
+  }
+
+  private isSharedTextureMat(_mat: THREE.Material) {
+    return false;
+  }
+
+  private ensureEnvironment() {
+    const key =
+      this.snap.screen === 'title' || this.snap.screen === 'lobby'
+        ? 'lobby'
+        : `map:${this.snap.rules.mapId}`;
+    if (key === this.currentEnvKey) return;
+    this.currentEnvKey = key;
+    this.lastBoardSig = '';
+
+    this.clearGroup(this.worldGroup);
+    this.clearGroup(this.particlesGroup);
+    this.ceilingLights = [];
+    this.lightShafts = [];
+    this.curtains = [];
+    this.dustPoints = null;
+    this.sakuraPoints = null;
+    this.doorMeshes.clear();
+
+    if (key === 'lobby') {
+      this.buildLobbyClassroom();
+    } else {
+      this.buildGameMap(this.snap.rules.mapId);
+    }
+    this.updateAtmosphere();
+    this.updateBlackboardIfNeeded();
+  }
+
+  private buildLobbyClassroom() {
+    const g = this.worldGroup;
+
+    // Clean waxed wood flooring
+    this.textures.woodFloor.repeat.set(4.5, 4.0);
+    this.textures.woodFloorRough.repeat.set(4.5, 4.0);
+    const floorMat = new THREE.MeshStandardMaterial({
+      map: this.textures.woodFloor,
+      roughnessMap: this.textures.woodFloorRough,
+      roughness: 0.62,
+      metalness: 0.06,
+      color: 0xffffff,
+    });
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(15.2, 14.2), floorMat);
+    floor.rotation.x = -Math.PI / 2;
+    floor.position.set(0, 0, 1.8);
+    floor.receiveShadow = true;
+    g.add(floor);
+
+    // Bright clean plaster walls with wood wainscoting
+    this.textures.wallPlaster.repeat.set(3.2, 1);
+    const wallMat = new THREE.MeshStandardMaterial({
+      map: this.textures.wallPlaster,
+      roughness: 0.86,
+      metalness: 0.0,
+      color: 0xffffff,
+    });
+    const woodTrim = new THREE.MeshStandardMaterial({ color: 0x73573e, roughness: 0.62 });
+    const darkWoodTrim = new THREE.MeshStandardMaterial({ color: 0x5c4430, roughness: 0.58 });
+    const plasterBeamMat = new THREE.MeshBasicMaterial({ color: 0xe3dcd0 });
+    const plasterBeamUndersideMat = new THREE.MeshBasicMaterial({ color: 0xd6cec1 });
+
+    // Back/North wall behind blackboard
+    const northWall = new THREE.Mesh(new THREE.BoxGeometry(15.2, 4.4, 0.3), wallMat);
+    northWall.position.set(0, 2.2, -5.2);
+    northWall.receiveShadow = true;
+    g.add(northWall);
+
+    // East wall built with proper openings for Front & Rear classroom sliding doors!
+    // Front door centered at z = -2.95 (width 2.05), Rear door centered at z = 5.45 (width 2.05)
+    const eastSeg1 = new THREE.Mesh(new THREE.BoxGeometry(0.3, 4.4, 1.25), wallMat);
+    eastSeg1.position.set(7.6, 2.2, -4.6); // -5.225 .. -3.975
+    const eastSegMid = new THREE.Mesh(new THREE.BoxGeometry(0.3, 4.4, 6.35), wallMat);
+    eastSegMid.position.set(7.6, 2.2, 1.25); // -1.925 .. 4.425
+    const eastSegRear = new THREE.Mesh(new THREE.BoxGeometry(0.3, 4.4, 2.35), wallMat);
+    eastSegRear.position.set(7.6, 2.2, 7.65); // 6.475 .. 8.825
+    // Wall header strips above the 2.67m-tall sliding door + transom units
+    const eastHeadFront = new THREE.Mesh(new THREE.BoxGeometry(0.3, 1.72, 2.15), wallMat);
+    eastHeadFront.position.set(7.6, 3.55, -2.95);
+    const eastHeadRear = new THREE.Mesh(new THREE.BoxGeometry(0.3, 1.72, 2.15), wallMat);
+    eastHeadRear.position.set(7.6, 3.55, 5.45);
+    g.add(eastSeg1, eastSegMid, eastSegRear, eastHeadFront, eastHeadRear);
+
+    // Authentic Front & Rear Japanese sliding doors (前後2枚引き戸 + 欄間ガラス)
+    const frontDoor = buildClassroomSlidingDoor({
+      doorTex: this.textures.slidingDoor,
+      width: 2.05,
+      height: 2.15,
+      transomHeight: 0.52,
+      openGap: 0.62,
+      includeCorridorBackdrop: true,
+    });
+    frontDoor.rotation.y = -Math.PI / 2;
+    frontDoor.position.set(7.52, 0, -2.95);
+    g.add(frontDoor);
+
+    const rearDoor = buildClassroomSlidingDoor({
+      doorTex: this.textures.slidingDoor,
+      width: 2.05,
+      height: 2.15,
+      transomHeight: 0.52,
+      openGap: 0.25,
+      includeCorridorBackdrop: true,
+    });
+    rearDoor.rotation.y = -Math.PI / 2;
+    rearDoor.position.set(7.52, 0, 5.45);
+    g.add(rearDoor);
+
+    // Overhead "2年B組" plaque beside front door + wall light switch
+    const classSignTex = this.textures.createRoomSign('2年B組');
+    const signPlaque = buildHangingRoomSign(classSignTex);
+    signPlaque.rotation.y = -Math.PI / 2;
+    signPlaque.position.set(7.38, 2.86, -2.95);
+    g.add(signPlaque);
+
+    const lightSwitch = buildWallLightSwitch();
+    lightSwitch.rotation.y = -Math.PI / 2;
+    lightSwitch.position.set(7.44, 1.32, -1.62);
+    g.add(lightSwitch);
+
+    // Acoustic tile ceiling + structural concrete cross-beams + crown molding
+    this.textures.ceilingTile.repeat.set(5, 4.5);
+    const ceiling = new THREE.Mesh(
+      new THREE.PlaneGeometry(15.6, 14.4),
+      new THREE.MeshBasicMaterial({ map: this.textures.ceilingTile, color: 0xf6f3ee, side: THREE.DoubleSide })
+    );
+    ceiling.rotation.x = Math.PI / 2;
+    ceiling.position.set(0, 4.32, 1.8);
+    g.add(ceiling);
+
+    for (const bz of [-2.4, 1.8, 5.8]) {
+      const beam = new THREE.Mesh(
+        new THREE.BoxGeometry(15.2, 0.16, 0.34),
+        [
+          plasterBeamMat,
+          plasterBeamMat,
+          plasterBeamMat,
+          plasterBeamUndersideMat,
+          plasterBeamMat,
+          plasterBeamMat,
+        ]
+      );
+      beam.position.set(0, 4.24, bz);
+      g.add(beam);
+    }
+    const crownNorth = new THREE.Mesh(new THREE.BoxGeometry(15.2, 0.1, 0.14), plasterBeamUndersideMat);
+    crownNorth.position.set(0, 4.27, -5.04);
+    g.add(crownNorth);
+
+    // South wall far back so chase camera never sits behind it
+    const southWall = new THREE.Mesh(new THREE.BoxGeometry(15.2, 4.4, 0.3), wallMat);
+    southWall.position.set(0, 2.2, 8.8);
+    g.add(southWall);
+
+    // Rear bulletin board on south wall + class notice feel
+    const rearCork = new THREE.Mesh(
+      new THREE.PlaneGeometry(3.8, 1.65),
+      new THREE.MeshStandardMaterial({ map: this.textures.bulletinBoard, roughness: 0.85, color: 0xffffff })
+    );
+    rearCork.rotation.y = Math.PI;
+    rearCork.position.set(0, 1.95, 8.62);
+    g.add(rearCork);
+
+    // West wall with crisp multi-pane aluminum/wood sunset windows & deep sill
+    const winFrameMat = new THREE.MeshStandardMaterial({ color: 0x6f5946, roughness: 0.58, metalness: 0.1 });
+    const sillMat = new THREE.MeshStandardMaterial({ color: 0x8d6e50, roughness: 0.55 });
+    const wBottom = new THREE.Mesh(new THREE.BoxGeometry(0.32, 1.08, 14.0), wallMat);
+    wBottom.position.set(-7.6, 0.54, 1.8);
+    const wTop = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.88, 14.0), wallMat);
+    wTop.position.set(-7.6, 3.96, 1.8);
+    const wSill = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.09, 13.8), sillMat);
+    wSill.position.set(-7.48, 1.08, 1.8);
+    const wHead = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.08, 13.8), winFrameMat);
+    wHead.position.set(-7.52, 3.52, 1.8);
+    g.add(wBottom, wTop, wSill, wHead);
+
+    // Main structural window pillars + thinner sliding sash mullions + transom bar
+    for (const pz of [-5.0, -1.6, 1.8, 5.2, 8.5]) {
+      const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.36, 2.46, 0.28), winFrameMat);
+      pillar.position.set(-7.6, 2.3, pz);
+      g.add(pillar);
+    }
+    for (const mz of [-3.3, 0.1, 3.5, 6.85]) {
+      const sash = new THREE.Mesh(new THREE.BoxGeometry(0.14, 2.42, 0.07), winFrameMat);
+      sash.position.set(-7.6, 2.3, mz);
+      g.add(sash);
+    }
+    const midTransom = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.08, 13.6), winFrameMat);
+    midTransom.position.set(-7.6, 2.92, 1.8);
+    g.add(midTransom);
+
+    // Subtle reflective window glass tint
+    const glassMat = new THREE.MeshStandardMaterial({
+      color: 0xffe8cc,
+      transparent: true,
+      opacity: 0.14,
+      roughness: 0.1,
+      metalness: 0.2,
+      depthWrite: false,
+    });
+    const glassPane = new THREE.Mesh(new THREE.PlaneGeometry(13.5, 2.42), glassMat);
+    glassPane.rotation.y = Math.PI / 2;
+    glassPane.position.set(-7.62, 2.3, 1.8);
+    g.add(glassPane);
+
+    // Rich sunset sky backdrop with mountain/roof silhouettes outside windows
+    const skyBackdrop = new THREE.Mesh(
+      new THREE.PlaneGeometry(26, 12),
+      new THREE.MeshBasicMaterial({ map: this.textures.sunsetSky, color: 0xffffff })
+    );
+    skyBackdrop.rotation.y = Math.PI / 2;
+    skyBackdrop.position.set(-14.2, 2.9, 1.2);
+    g.add(skyBackdrop);
+
+    // Curtain rail + softly gathered translucent cream curtains
+    const rail = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.025, 0.025, 13.6, 8),
+      new THREE.MeshStandardMaterial({ color: 0x9fa5ac, roughness: 0.35, metalness: 0.7 })
+    );
+    rail.rotation.x = Math.PI / 2;
+    rail.position.set(-7.25, 3.6, 1.8);
+    g.add(rail);
+
+    const curtainMat = new THREE.MeshStandardMaterial({
+      color: 0xfbf4e8,
+      transparent: true,
+      opacity: 0.54,
+      roughness: 0.9,
+      side: THREE.DoubleSide,
+    });
+    for (const cz of [-4.65, -1.55, 1.85, 5.15]) {
+      const c = new THREE.Mesh(new THREE.PlaneGeometry(0.88, 2.68, 1, 6), curtainMat);
+      c.position.set(-7.22, 2.28, cz);
+      c.rotation.y = Math.PI / 2 + 0.09;
+      this.curtains.push(c);
+      g.add(c);
+    }
+
+    // Refined golden-hour light shafts spilling across wooden desks
+    const shaftMat = new THREE.MeshBasicMaterial({
+      color: 0xffd6a6,
+      transparent: true,
+      opacity: 0.085,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    for (const sz of [-2.8, 0.4, 3.6]) {
+      const shaft = new THREE.Mesh(new THREE.PlaneGeometry(2.6, 7.6), shaftMat);
+      shaft.position.set(-3.9, 1.85, sz);
+      shaft.rotation.z = 0.88;
+      shaft.rotation.x = 0.06;
+      this.lightShafts.push(shaft);
+      g.add(shaft);
+    }
+
+    // Slate-green Lobby Blackboard (live CanvasTexture!) with refined frame + chalk sticks
+    const boardMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(6.8, 2.8),
+      new THREE.MeshStandardMaterial({
+        map: this.textures.lobbyBlackboard,
+        roughness: 0.86,
+        metalness: 0.02,
+        color: 0xffffff,
+      })
+    );
+    boardMesh.position.set(0, 2.22, -5.0);
+    g.add(boardMesh);
+
+    const frameTop = new THREE.Mesh(new THREE.BoxGeometry(7.08, 0.13, 0.14), woodTrim);
+    frameTop.position.set(0, 3.66, -4.98);
+    const frameTray = new THREE.Mesh(new THREE.BoxGeometry(7.08, 0.12, 0.28), woodTrim);
+    frameTray.position.set(0, 0.78, -4.9);
+    const frameL = new THREE.Mesh(new THREE.BoxGeometry(0.13, 2.98, 0.14), woodTrim);
+    frameL.position.set(-3.47, 2.22, -4.98);
+    const frameR = frameL.clone();
+    frameR.position.x = 3.47;
+    g.add(frameTop, frameTray, frameL, frameR);
+
+    // Little chalk sticks & eraser resting on blackboard tray
+    const trayChalk1 = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.015, 0.015, 0.16, 6),
+      new THREE.MeshStandardMaterial({ color: 0xf4f1ea, roughness: 0.95 })
+    );
+    trayChalk1.rotation.z = Math.PI / 2;
+    trayChalk1.position.set(-1.8, 0.86, -4.84);
+    const trayChalk2 = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.015, 0.015, 0.14, 6),
+      new THREE.MeshStandardMaterial({ color: 0xf5ce52, roughness: 0.95 })
+    );
+    trayChalk2.rotation.z = Math.PI / 2;
+    trayChalk2.position.set(-1.45, 0.86, -4.84);
+    const trayEraser = new THREE.Mesh(
+      new THREE.BoxGeometry(0.22, 0.075, 0.11),
+      new THREE.MeshStandardMaterial({ color: 0xc28a58, roughness: 0.75 })
+    );
+    trayEraser.position.set(1.6, 0.88, -4.84);
+    g.add(trayChalk1, trayChalk2, trayEraser);
+
+    // Authentic Teacher Podium (教卓) with rollbook, chalk box, eraser
+    const podium = buildTeacherPodium(woodTrim, darkWoodTrim);
+    podium.position.set(0, 0, -3.65);
+    g.add(podium);
+
+    // Wall clock centered cleanly above blackboard
+    const clockRim = new THREE.Mesh(
+      new THREE.TorusGeometry(0.32, 0.028, 8, 24),
+      darkWoodTrim
+    );
+    clockRim.position.set(0, 3.96, -4.96);
+    const clock = new THREE.Mesh(
+      new THREE.CircleGeometry(0.31, 24),
+      new THREE.MeshStandardMaterial({ map: this.textures.clockFace, roughness: 0.35, color: 0xffffff })
+    );
+    clock.position.set(0, 3.96, -4.95);
+    g.add(clockRim, clock);
+
+    // Retro PA Broadcast Speaker above-left of blackboard + Class Motto above-right
+    const speaker = buildSpeakerBox();
+    speaker.position.set(-5.05, 3.65, -4.92);
+    g.add(speaker);
+
+    const mottoFrame = new THREE.Mesh(
+      new THREE.BoxGeometry(1.76, 0.58, 0.07),
+      darkWoodTrim
+    );
+    mottoFrame.position.set(4.8, 3.55, -4.97);
+    const mottoFace = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.62, 0.46),
+      new THREE.MeshStandardMaterial({ map: this.textures.classMotto, roughness: 0.55, color: 0xffffff })
+    );
+    mottoFace.position.set(4.8, 3.55, -4.92);
+    g.add(mottoFrame, mottoFace);
+
+    // Cork bulletin board neatly mounted between front door & lockers on East wall
+    const eastCorkFrame = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.38, 2.2), woodTrim);
+    eastCorkFrame.position.set(7.4, 2.02, -0.35);
+    const eastCork = new THREE.Mesh(
+      new THREE.PlaneGeometry(2.06, 1.24),
+      new THREE.MeshStandardMaterial({ map: this.textures.bulletinBoard, roughness: 0.86, color: 0xffffff })
+    );
+    eastCork.rotation.y = -Math.PI / 2;
+    eastCork.position.set(7.35, 2.02, -0.35);
+    g.add(eastCorkFrame, eastCork);
+
+    // Detailed 4-unit student locker bank with bags on top along East wall
+    const lockers = buildDetailedLockerBank(4, 1.56);
+    lockers.rotation.y = -Math.PI / 2;
+    lockers.position.set(7.16, 0, 2.45);
+    g.add(lockers);
+
+    // Recycling bins + broom tucked cleanly near rear door, fire extinguisher near front corner
+    const trashCorner = buildClassroomTrashAndBroom();
+    trashCorner.rotation.y = -Math.PI / 2;
+    trashCorner.position.set(7.16, 0, 7.15);
+    g.add(trashCorner);
+
+    const ext = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.11, 0.11, 0.56, 12),
+      new THREE.MeshStandardMaterial({ color: 0xc24c42, roughness: 0.35, metalness: 0.3 })
+    );
+    ext.position.set(7.15, 0.28, -4.45);
+    g.add(ext);
+
+    // Desks & chairs flanking center aisle (matches LOBBY_COLLIDERS exactly!)
+    const deskWood = new THREE.MeshStandardMaterial({ color: 0xb58d63, roughness: 0.62 });
+    const metalMat = new THREE.MeshStandardMaterial({ color: 0x5c6470, roughness: 0.38, metalness: 0.65 });
+    const deskCoords: [number, number][] = [
+      [-3.3, -0.1],
+      [3.3, -0.1],
+      [-3.3, 2.9],
+      [3.3, 2.9],
+    ];
+    deskCoords.forEach(([dx, dz], idx) => {
+      const set = buildSchoolDeskSet(deskWood, metalMat);
+      set.position.set(dx, 0, dz);
+      // Add a neat open/closed notebook on a couple desks for lived-in realism
+      if (idx === 0 || idx === 3) {
+        const nb = new THREE.Mesh(
+          new THREE.BoxGeometry(0.26, 0.025, 0.34),
+          new THREE.MeshStandardMaterial({ color: idx === 0 ? 0x5b82a6 : 0xe5d8bd, roughness: 0.72 })
+        );
+        nb.position.set(idx === 0 ? -0.18 : 0.22, 0.785, -0.05);
+        nb.rotation.y = idx === 0 ? 0.16 : -0.12;
+        set.add(nb);
+      }
+      g.add(set);
+    });
+
+    // Suspended dual-tube Japanese school fluorescent fixtures
+    const fixtureMat = new THREE.MeshBasicMaterial({ color: 0xfffaf0 });
+    this.ceilingLights.push(fixtureMat);
+    for (const fx of [-3.4, 3.4]) {
+      for (const fz of [-1.2, 2.8]) {
+        const lamp = buildFluorescentFixture(fixtureMat);
+        lamp.position.set(fx, 4.08, fz);
+        g.add(lamp);
+      }
+    }
+
+    // Subtle sunlit floating chalk dust motes
+    this.dustPoints = this.createDustParticles(100, 14, 4, 10, 0xffe4b8);
+    this.particlesGroup.add(this.dustPoints);
+  }
+
+  private buildGameMap(mapId: MapId) {
+    const map = MAPS[mapId];
+    const g = this.worldGroup;
+
+    const w = map.bounds.maxX - map.bounds.minX;
+    const h = map.bounds.maxZ - map.bounds.minZ;
+    const cx = (map.bounds.minX + map.bounds.maxX) / 2;
+    const cz = (map.bounds.minZ + map.bounds.maxZ) / 2;
+
+    if (map.outdoor) {
+      // Extended natural ground beyond fence so outdoor yard never floats in void!
+      this.textures.schoolyardGround.repeat.set(16, 16);
+      const groundMat = new THREE.MeshStandardMaterial({
+        map: this.textures.schoolyardGround,
+        roughness: 0.94,
+        metalness: 0.0,
+        color: 0xffffff,
+      });
+      const ground = new THREE.Mesh(new THREE.PlaneGeometry(140, 140), groundMat);
+      ground.rotation.x = -Math.PI / 2;
+      ground.position.set(0, 0, 0);
+      ground.receiveShadow = true;
+      g.add(ground);
+
+      // Court surface & chalk lines
+      const court = new THREE.Mesh(
+        new THREE.PlaneGeometry(15, 19),
+        new THREE.MeshStandardMaterial({ color: 0x7f9394, roughness: 0.86 })
+      );
+      court.rotation.x = -Math.PI / 2;
+      court.position.set(-16, 0.025, -6);
+      court.receiveShadow = true;
+      g.add(court);
+
+      // Sandpit
+      const sand = new THREE.Mesh(
+        new THREE.BoxGeometry(10, 0.14, 7),
+        new THREE.MeshStandardMaterial({ color: 0xd9c29c, roughness: 0.98 })
+      );
+      sand.position.set(16, 0.04, -12);
+      sand.receiveShadow = true;
+      g.add(sand);
+
+      // Center circle chalk ring
+      const circle = new THREE.Mesh(
+        new THREE.RingGeometry(4.2, 4.42, 48),
+        new THREE.MeshBasicMaterial({ color: 0xf1efea, side: THREE.DoubleSide })
+      );
+      circle.rotation.x = -Math.PI / 2;
+      circle.position.set(0, 0.03, 0);
+      g.add(circle);
+
+      // Track oval lines
+      const trackRect = new THREE.Mesh(
+        new THREE.RingGeometry(11.5, 11.75, 48),
+        new THREE.MeshBasicMaterial({ color: 0xf1efea, side: THREE.DoubleSide, transparent: true, opacity: 0.72 })
+      );
+      trackRect.rotation.x = -Math.PI / 2;
+      trackRect.scale.set(1.9, 0.55, 1);
+      trackRect.position.set(0, 0.028, 14);
+      g.add(trackRect);
+
+      // Chain-link perimeter fences (posts + rails)
+      const postMat = new THREE.MeshStandardMaterial({ color: 0x5c6870, roughness: 0.4, metalness: 0.72 });
+      const meshFenceMat = new THREE.MeshStandardMaterial({
+        color: 0x7d8a92,
+        transparent: true,
+        opacity: 0.28,
+        side: THREE.DoubleSide,
+      });
+      const fenceSpecs: Array<[number, number, number, number, number]> = [
+        [0, 1.4, -24, 56, 0],
+        [0, 1.4, 24, 56, 0],
+        [-28, 1.4, 0, 48, Math.PI / 2],
+        [28, 1.4, 0, 48, Math.PI / 2],
+      ];
+      for (const [fx, fy, fz, len, ry] of fenceSpecs) {
+        const panel = new THREE.Mesh(new THREE.PlaneGeometry(len, 2.8), meshFenceMat);
+        panel.position.set(fx, fy, fz);
+        panel.rotation.y = ry;
+        g.add(panel);
+        const rail = new THREE.Mesh(new THREE.BoxGeometry(len, 0.08, 0.08), postMat);
+        rail.position.set(fx, 2.75, fz);
+        rail.rotation.y = ry;
+        g.add(rail);
+      }
+
+      // Cherry blossom trees lining north walkway + outside backdrop grove
+      const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c4637, roughness: 0.92 });
+      const petalMat = new THREE.MeshStandardMaterial({ color: 0xf1b8c2, roughness: 0.78 });
+      const treeSpots: [number, number][] = [
+        [-20, -20],
+        [-10, -20],
+        [11, -20],
+        [21, -20],
+        [-34, -14],
+        [-35, 10],
+        [34, -8],
+        [35, 14],
+        [-12, -32],
+        [8, -33],
+      ];
+      for (const [tx, tz] of treeSpots) {
+        const tree = buildCherryTree(trunkMat, petalMat);
+        tree.position.set(tx, 0, tz);
+        g.add(tree);
+      }
+
+      // Basketball hoops
+      const h1 = buildBasketballHoop();
+      h1.position.set(-16, 0, -15);
+      const h2 = buildBasketballHoop();
+      h2.position.set(-16, 0, 3);
+      h2.rotation.y = Math.PI;
+      g.add(h1, h2);
+
+      // Sports equipment shed (体育倉庫)
+      const shedMat = new THREE.MeshStandardMaterial({ color: 0xcfc6b8, roughness: 0.85 });
+      const roofMat = new THREE.MeshStandardMaterial({ color: 0x4b5c6b, roughness: 0.5, metalness: 0.25 });
+      const shed = new THREE.Mesh(new THREE.BoxGeometry(6, 3.2, 6), shedMat);
+      shed.position.set(22.5, 1.6, 7.5);
+      shed.castShadow = true;
+      shed.receiveShadow = true;
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.35, 6.8), roofMat);
+      roof.position.set(22.5, 3.35, 7.5);
+      g.add(shed, roof);
+
+      // Benches
+      const benchMat = new THREE.MeshStandardMaterial({ color: 0x8f6b4a, roughness: 0.75 });
+      for (const bx of [-4.2, 4.2]) {
+        const b = new THREE.Mesh(new THREE.BoxGeometry(3.8, 0.14, 0.9), benchMat);
+        b.position.set(bx, 0.5, -19.8);
+        b.castShadow = true;
+        g.add(b);
+      }
+
+      // Falling sakura petals
+      this.sakuraPoints = this.createDustParticles(150, 56, 8, 48, 0xf7cdd4);
+      this.particlesGroup.add(this.sakuraPoints);
+    } else {
+      // Indoor corridor floor base
+      this.textures.corridorTile.repeat.set(Math.ceil(w / 4), Math.ceil(h / 4));
+      const baseFloor = new THREE.Mesh(
+        new THREE.PlaneGeometry(w + 1, h + 1),
+        new THREE.MeshStandardMaterial({
+          map: this.textures.corridorTile,
+          roughness: 0.78,
+          metalness: 0.02,
+          color: 0xffffff,
+        })
+      );
+      baseFloor.rotation.x = -Math.PI / 2;
+      baseFloor.position.set(cx, 0, cz);
+      baseFloor.receiveShadow = true;
+      g.add(baseFloor);
+
+      // Room wood flooring patches offset +0.02 on Y to prevent Z-fighting
+      this.textures.woodFloor.repeat.set(3, 3);
+      const roomFloorMat = new THREE.MeshStandardMaterial({
+        map: this.textures.woodFloor,
+        roughness: 0.72,
+        color: 0xffffff,
+      });
+      for (const room of map.rooms) {
+        if (room.id === 'corridor' || room.id === 'corridor_outer') continue;
+        const rw = room.maxX - room.minX;
+        const rd = room.maxZ - room.minZ;
+        const rf = new THREE.Mesh(new THREE.PlaneGeometry(rw - 0.1, rd - 0.1), roomFloorMat);
+        rf.rotation.x = -Math.PI / 2;
+        rf.position.set((room.minX + room.maxX) / 2, 0.02, (room.minZ + room.maxZ) / 2);
+        rf.receiveShadow = true;
+        g.add(rf);
+      }
+
+      // Walls built directly from authoritative AABB definitions!
+      this.textures.wallPlaster.repeat.set(1.8, 1);
+      const wallMat = new THREE.MeshStandardMaterial({
+        map: this.textures.wallPlaster,
+        roughness: 0.88,
+        color: 0xffffff,
+      });
+      const wallH = 3.2;
+      for (const wall of map.walls) {
+        const ww = Math.max(0.18, wall.maxX - wall.minX);
+        const wd = Math.max(0.18, wall.maxZ - wall.minZ);
+        const isPlanter = wall.solidCamera === false && mapId === 'special';
+        const mh = isPlanter ? 0.6 : wallH;
+        const mesh = new THREE.Mesh(
+          new THREE.BoxGeometry(ww, mh, wd),
+          isPlanter ? new THREE.MeshStandardMaterial({ color: 0x8e7c6a, roughness: 0.85 }) : wallMat
+        );
+        mesh.position.set((wall.minX + wall.maxX) / 2, mh / 2, (wall.minZ + wall.maxZ) / 2);
+        mesh.castShadow = !isPlanter;
+        mesh.receiveShadow = true;
+        g.add(mesh);
+      }
+
+      // Special map central courtyard tree
+      if (mapId === 'special') {
+        const lawn = new THREE.Mesh(
+          new THREE.PlaneGeometry(7.2, 7.2),
+          new THREE.MeshStandardMaterial({ color: 0x7b9870, roughness: 0.96 })
+        );
+        lawn.rotation.x = -Math.PI / 2;
+        lawn.position.set(0, 0.03, 0);
+        g.add(lawn);
+        const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c4637, roughness: 0.9 });
+        const petalMat = new THREE.MeshStandardMaterial({ color: 0xf1b8c2, roughness: 0.78 });
+        const tree = buildCherryTree(trunkMat, petalMat);
+        tree.scale.setScalar(0.85);
+        g.add(tree);
+      }
+
+      // Props (desks, tables, blackboards)
+      const deskWood = new THREE.MeshStandardMaterial({ color: 0xa8825c, roughness: 0.7 });
+      const metalMat = new THREE.MeshStandardMaterial({ color: 0x5c6470, roughness: 0.45, metalness: 0.58 });
+      const bbMat = new THREE.MeshStandardMaterial({
+        map: this.textures.blackboardStatic,
+        roughness: 0.86,
+        color: 0xffffff,
+      });
+
+      if (mapId === 'classroom') {
+        const woodTrim = new THREE.MeshStandardMaterial({ color: 0x73573e, roughness: 0.65 });
+        const darkTrim = new THREE.MeshStandardMaterial({ color: 0x5c4430, roughness: 0.6 });
+        const lampMat = new THREE.MeshBasicMaterial({ color: 0xfff8ec });
+        this.ceilingLights.push(lampMat);
+
+        // Classrooms: blackboards with chalk tray, clocks, PA speakers, podiums, lockers & room signs
+        const roomMeta: Array<{ x: number; label: string; hasBoard: boolean }> = [
+          { x: -19, label: '1年A組', hasBoard: true },
+          { x: -9.5, label: '1年B組', hasBoard: true },
+          { x: 0, label: '会議室', hasBoard: false },
+          { x: 9.5, label: '2年A組', hasBoard: true },
+          { x: 19, label: '2年B組', hasBoard: true },
+        ];
+        for (const rm of roomMeta) {
+          // Overhead hanging room sign facing the corridor
+          const sign = buildHangingRoomSign(this.textures.createRoomSign(rm.label));
+          sign.position.set(rm.x, 2.9, -0.78);
+          g.add(sign);
+
+          // Ceiling fluorescent light in each room
+          const roomLamp = buildFluorescentFixture(lampMat);
+          roomLamp.position.set(rm.x, 3.12, -7.2);
+          g.add(roomLamp);
+
+          if (rm.hasBoard) {
+            const bb = new THREE.Mesh(new THREE.PlaneGeometry(5.2, 1.9), bbMat);
+            bb.position.set(rm.x, 1.85, -13.52);
+            const tray = new THREE.Mesh(new THREE.BoxGeometry(5.4, 0.09, 0.22), woodTrim);
+            tray.position.set(rm.x, 0.88, -13.45);
+            const topF = new THREE.Mesh(new THREE.BoxGeometry(5.4, 0.08, 0.09), woodTrim);
+            topF.position.set(rm.x, 2.82, -13.5);
+            const clock = new THREE.Mesh(
+              new THREE.CircleGeometry(0.28, 20),
+              new THREE.MeshStandardMaterial({ map: this.textures.clockFace, roughness: 0.4, color: 0xffffff })
+            );
+            clock.position.set(rm.x, 3.04, -13.48);
+            const speaker = buildSpeakerBox();
+            speaker.scale.setScalar(0.8);
+            speaker.position.set(rm.x - 3.0, 2.65, -13.48);
+            const podium = buildTeacherPodium(woodTrim, darkTrim);
+            podium.scale.setScalar(0.88);
+            podium.position.set(rm.x, 0, -12.35);
+            g.add(bb, tray, topF, clock, speaker, podium);
+          } else {
+            // Meeting room bulletin board + framed class motto (strictly clear Z & Y to prevent Z-fighting)
+            const frame = new THREE.Mesh(new THREE.BoxGeometry(4.4, 1.98, 0.08), woodTrim);
+            frame.position.set(0, 1.82, -13.54);
+            const board = new THREE.Mesh(
+              new THREE.PlaneGeometry(4.2, 1.8),
+              new THREE.MeshStandardMaterial({ map: this.textures.bulletinBoard, roughness: 0.85, color: 0xffffff })
+            );
+            board.position.set(0, 1.82, -13.485);
+            const motto = new THREE.Mesh(
+              new THREE.PlaneGeometry(2.0, 0.56),
+              new THREE.MeshStandardMaterial({ map: this.textures.classMotto, roughness: 0.55, color: 0xffffff })
+            );
+            motto.position.set(0, 3.16, -13.49);
+            g.add(frame, board, motto);
+          }
+        }
+
+        // Corridor fluorescent fixtures & south corridor sunset windows + sky glow
+        for (const cxLight of [-16, -8, 0, 8, 16]) {
+          const hLamp = buildFluorescentFixture(lampMat);
+          hLamp.position.set(cxLight, 3.12, 3.6);
+          g.add(hLamp);
+        }
+        const corSky = new THREE.Mesh(
+          new THREE.PlaneGeometry(54, 8),
+          new THREE.MeshBasicMaterial({ map: this.textures.sunsetSky, color: 0xffffff })
+        );
+        corSky.rotation.y = Math.PI;
+        corSky.position.set(0, 2.4, 12.2);
+        g.add(corSky);
+        // Corridor sunset window mullions along south wall
+        const corWinMat = new THREE.MeshBasicMaterial({ color: 0xffd5a6, transparent: true, opacity: 0.34 });
+        for (const wx of [-18, -10, -2, 6, 14, 20]) {
+          const winGlow = new THREE.Mesh(new THREE.PlaneGeometry(4.6, 1.5), corWinMat);
+          winGlow.rotation.y = Math.PI;
+          winGlow.position.set(wx, 2.15, 8.56);
+          g.add(winGlow);
+          const sill = new THREE.Mesh(new THREE.BoxGeometry(4.8, 0.09, 0.25), woodTrim);
+          sill.position.set(wx, 1.38, 8.5);
+          g.add(sill);
+        }
+        // Subtle corridor light shafts
+        const corShaftMat = new THREE.MeshBasicMaterial({
+          color: 0xffd2a0,
+          transparent: true,
+          opacity: 0.075,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        });
+        for (const sx of [-14, 0, 14]) {
+          const s = new THREE.Mesh(new THREE.PlaneGeometry(4.2, 6.2), corShaftMat);
+          s.position.set(sx, 1.5, 5.2);
+          s.rotation.x = -0.82;
+          this.lightShafts.push(s);
+          g.add(s);
+        }
+
+        // Student lockers along corridor wall & neat trash/broom corner
+        const corLockers = buildDetailedLockerBank(4, 1.48);
+        corLockers.position.set(-14.5, 0, 8.15);
+        corLockers.rotation.y = Math.PI;
+        const corLockers2 = buildDetailedLockerBank(4, 1.48);
+        corLockers2.position.set(14.5, 0, 8.15);
+        corLockers2.rotation.y = Math.PI;
+        const trash = buildClassroomTrashAndBroom();
+        trash.position.set(-22.4, 0, 7.8);
+        g.add(corLockers, corLockers2, trash);
+
+        // Render desks matching props AABBs
+        for (const p of map.props) {
+          const pw = p.maxX - p.minX;
+          const pd = p.maxZ - p.minZ;
+          const px = (p.minX + p.maxX) / 2;
+          const pz = (p.minZ + p.maxZ) / 2;
+          if (pw > 3.5) {
+            // Refined meeting table with metal legs
+            const mt = new THREE.Mesh(new THREE.BoxGeometry(pw, 0.09, pd), deskWood);
+            mt.position.set(px, 0.78, pz);
+            mt.castShadow = true;
+            g.add(mt);
+            for (const lx of [px - pw / 2 + 0.25, px + pw / 2 - 0.25]) {
+              for (const lz of [pz - pd / 2 + 0.25, pz + pd / 2 - 0.25]) {
+                const leg = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.76, 0.1), metalMat);
+                leg.position.set(lx, 0.38, lz);
+                g.add(leg);
+              }
+            }
+          } else {
+            const set = buildSchoolDeskSet(deskWood, metalMat);
+            set.position.set(px, 0, pz);
+            g.add(set);
+          }
+        }
+      } else {
+        // Special map distinct furniture silhouettes
+        for (const p of map.props) {
+          const pw = p.maxX - p.minX;
+          const pd = p.maxZ - p.minZ;
+          const px = (p.minX + p.maxX) / 2;
+          const pz = (p.minZ + p.maxZ) / 2;
+          const isShelf = px < -10 && pz < -5;
+          const isPiano = px < -10 && pz > 8;
+          const mh = isShelf ? 2.2 : isPiano ? 1.2 : 0.88;
+          const col = isPiano ? 0x26262c : isShelf ? 0x73573e : 0xa68362;
+          const mesh = new THREE.Mesh(
+            new THREE.BoxGeometry(pw, mh, pd),
+            new THREE.MeshStandardMaterial({ color: col, roughness: isPiano ? 0.25 : 0.78 })
+          );
+          mesh.position.set(px, mh / 2, pz);
+          mesh.castShadow = true;
+          g.add(mesh);
+        }
+      }
+
+      // Dust particles
+      this.dustPoints = this.createDustParticles(120, w, 3.2, h, 0xffe4b8);
+      this.particlesGroup.add(this.dustPoints);
+    }
+
+    // Authentic wood-and-glass sliding doors in every doorway (open normally, slide shut during door_lock sabotage!)
+    for (const d of map.doors) {
+      const doorGroup = buildClassroomSlidingDoor({
+        doorTex: this.textures.slidingDoor,
+        width: d.width,
+        height: 2.38,
+        transomHeight: 0.62,
+        openGap: d.width * 0.4,
+      });
+      doorGroup.position.set(d.x, 0, d.z);
+      if (d.axis === 'z') {
+        doorGroup.rotation.y = Math.PI / 2;
+      }
+      this.doorMeshes.set(d.id, { group: doorGroup, width: d.width });
+      g.add(doorGroup);
+    }
+
+    // Emergency Meeting Pedestal
+    const ped = buildEmergencyPedestal();
+    ped.position.set(map.emergencyButton.x, 0, map.emergencyButton.z);
+    g.add(ped);
+  }
+
+  private createDustParticles(count: number, spanX: number, spanY: number, spanZ: number, color: number) {
+    const pos = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      pos[i * 3] = (Math.random() - 0.5) * spanX;
+      pos[i * 3 + 1] = 0.5 + Math.random() * spanY;
+      pos[i * 3 + 2] = (Math.random() - 0.5) * spanZ;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    const mat = new THREE.PointsMaterial({
+      color,
+      size: color === 0xf7cdd4 ? 0.16 : 0.085,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    });
+    return new THREE.Points(geo, mat);
+  }
+
+  private updateBlackboardIfNeeded() {
+    if (this.currentEnvKey !== 'lobby') return;
+    const sig = JSON.stringify({
+      r: this.snap.rules,
+      c: this.snap.countdown,
+      n: this.snap.players.length,
+    });
+    if (sig === this.lastBoardSig) return;
+    this.lastBoardSig = sig;
+    renderLobbyBlackboard(
+      this.textures.lobbyBlackboardCanvas,
+      this.snap.rules,
+      this.snap.countdown,
+      this.snap.players.length
+    );
+    this.textures.lobbyBlackboard.needsUpdate = true;
+  }
+
+  private updateAtmosphere() {
+    const isNightOrBlackout =
+      this.snap.isNight || this.snap.sabotage?.type === 'blackout';
+    const isChalkFog = this.snap.sabotage?.type === 'chalk_fog';
+    const map = MAPS[this.snap.rules.mapId];
+    const outdoorDay = this.currentEnvKey !== 'lobby' && map.outdoor && !isNightOrBlackout;
+
+    if (isNightOrBlackout) {
+      const isBlackout = this.snap.sabotage?.type === 'blackout';
+      const wolfBoost = Boolean(isBlackout && this.snap.isWolfLocal);
+      this.scene.background = new THREE.Color(0x141a28);
+      this.scene.fog = new THREE.FogExp2(
+        0x141a28,
+        isBlackout ? (wolfBoost ? 0.042 : 0.092) : 0.055
+      );
+      this.hemiLight.color.setHex(0x4b5c82);
+      this.hemiLight.groundColor.setHex(0x1a1d28);
+      this.hemiLight.intensity = wolfBoost ? 0.56 : 0.34;
+      this.keyLight.color.setHex(0x6e85b8);
+      this.keyLight.intensity = wolfBoost ? 0.5 : 0.32;
+      this.fillLight.intensity = wolfBoost ? 0.28 : 0.16;
+      this.playerLamp.distance = wolfBoost ? 22 : 13;
+      this.playerLamp.intensity = wolfBoost ? 5.2 : 3.8;
+      this.ceilingLights.forEach((m) => m.color.setHex(0x2d3340));
+      this.lightShafts.forEach((s) => (s.visible = false));
+    } else if (isChalkFog) {
+      this.scene.background = new THREE.Color(0xd9d6ce);
+      this.scene.fog = new THREE.FogExp2(0xd9d6ce, 0.082);
+      this.hemiLight.color.setHex(0xf4efe6);
+      this.hemiLight.groundColor.setHex(0x887f74);
+      this.hemiLight.intensity = 0.85;
+      this.keyLight.color.setHex(0xf5dfc4);
+      this.keyLight.intensity = 1.0;
+      this.playerLamp.intensity = 0;
+      this.lightShafts.forEach((s) => (s.visible = true));
+    } else if (outdoorDay) {
+      this.scene.background = new THREE.Color(0xe9b08e);
+      this.scene.fog = new THREE.FogExp2(0xe9b08e, 0.014);
+      this.hemiLight.color.setHex(0xf8cfad);
+      this.hemiLight.groundColor.setHex(0x8c7058);
+      this.hemiLight.intensity = 1.05;
+      this.keyLight.color.setHex(0xffcb94);
+      this.keyLight.intensity = 1.9;
+      this.fillLight.intensity = 0.55;
+      this.playerLamp.intensity = 0;
+    } else {
+      // Iconic after-school golden hour!
+      this.scene.background = new THREE.Color(0x8c6d74);
+      this.scene.fog = new THREE.FogExp2(0x8c6d74, 0.022);
+      this.hemiLight.color.setHex(0xf5c39c);
+      this.hemiLight.groundColor.setHex(0x5b5066);
+      this.hemiLight.intensity = 0.94;
+      this.keyLight.color.setHex(0xffc98e);
+      this.keyLight.intensity = 1.85;
+      this.fillLight.intensity = 0.52;
+      this.playerLamp.intensity = 0;
+      this.ceilingLights.forEach((m) => m.color.setHex(0xf4f0e4));
+      this.lightShafts.forEach((s) => (s.visible = true));
+    }
+  }
+
+  private syncActors() {
+    const aliveIds = new Set(this.snap.players.map((p) => p.id));
+    // Remove disconnected actors
+    for (const [id, entry] of this.actors.entries()) {
+      if (!aliveIds.has(id)) {
+        this.actorsGroup.remove(entry.rig.root);
+        entry.rig.dispose();
+        this.actors.delete(id);
+      }
+    }
+
+    const localPlayer = this.snap.players.find((p) => p.id === this.snap.localPlayerId);
+    const localIsAlive = localPlayer?.alive ?? true;
+
+    for (const p of this.snap.players) {
+      const sig = JSON.stringify(p.appearance);
+      let entry = this.actors.get(p.id);
+      if (!entry || entry.sig !== sig) {
+        if (entry) {
+          this.actorsGroup.remove(entry.rig.root);
+          entry.rig.dispose();
+        }
+        const rig = buildStudentCharacter(p.appearance, this.textures.contactShadow);
+        this.actorsGroup.add(rig.root);
+        entry = {
+          rig,
+          sig,
+          walkPhase: Math.random() * 6,
+          nextBlinkAt: this.elapsed + 1.8 + Math.random() * 3.5,
+          blinkUntil: 0,
+        };
+        this.actors.set(p.id, entry);
+      }
+
+      // Visibility: hide local rig in FPS mode so camera never sits inside hair/head;
+      // show local rig during face inspection (V key) or blackboard writing!
+      const isLocal = p.id === this.snap.localPlayerId;
+      const isGhost = !p.alive;
+      const showLocalBody = this.faceInspectMode || this.snap.editingBlackboard;
+      entry.rig.root.visible =
+        this.snap.screen !== 'title' &&
+        (!isLocal || showLocalBody) &&
+        (!isGhost || !localIsAlive || isLocal);
+      entry.rig.setGhost(isGhost);
+
+      if (isLocal) {
+        entry.rig.root.position.set(this.localPos.x, 0, this.localPos.z);
+        entry.rig.root.rotation.y = this.localPos.yaw;
+      } else {
+        entry.rig.root.position.lerp(_v3.set(p.x, 0, p.z), 0.25);
+        entry.rig.root.rotation.y = p.yaw;
+      }
+    }
+  }
+
+  private syncDynamicMarkers() {
+    const showInGame = this.snap.screen === 'playing' || this.snap.screen === 'meeting' || this.snap.screen === 'night';
+    const wantedTasks = new Set(
+      showInGame ? this.snap.myTasks.filter((t) => !t.completed).map((t) => t.spotId) : []
+    );
+
+    for (const [id, m] of this.taskMeshes.entries()) {
+      if (!wantedTasks.has(id)) {
+        this.dynamicGroup.remove(m);
+        this.taskMeshes.delete(id);
+      }
+    }
+    if (showInGame) {
+      for (const t of this.snap.myTasks) {
+        if (t.completed || this.taskMeshes.has(t.spotId)) continue;
+        const m = buildTaskMarker(0xf5ce52);
+        m.position.set(t.x, 0, t.z);
+        this.dynamicGroup.add(m);
+        this.taskMeshes.set(t.spotId, m);
+      }
+    }
+
+    // Victim essay-stack props
+    const wantedVictims = new Set(
+      showInGame ? this.snap.victims.filter((v) => !v.reported).map((v) => v.id) : []
+    );
+    for (const [id, m] of this.victimMeshes.entries()) {
+      if (!wantedVictims.has(id)) {
+        this.dynamicGroup.remove(m);
+        this.victimMeshes.delete(id);
+      }
+    }
+    if (showInGame) {
+      for (const v of this.snap.victims) {
+        if (v.reported || this.victimMeshes.has(v.id)) continue;
+        const m = buildVictimEssayProp(v.color, v.playerName);
+        m.position.set(v.x, 0, v.z);
+        this.dynamicGroup.add(m);
+        this.victimMeshes.set(v.id, m);
+      }
+    }
+
+    // Sabotage fix beacons
+    const wantedFixes = new Set(
+      showInGame && this.snap.sabotage
+        ? this.snap.sabotage.requiredSpotIds.filter((id) => !this.snap.sabotage!.fixedSpotIds.includes(id))
+        : []
+    );
+    for (const [id, m] of this.sabotageMeshes.entries()) {
+      if (!wantedFixes.has(id)) {
+        this.dynamicGroup.remove(m);
+        this.sabotageMeshes.delete(id);
+      }
+    }
+    if (showInGame && this.snap.sabotage) {
+      const map = MAPS[this.snap.rules.mapId];
+      for (const fId of wantedFixes) {
+        if (this.sabotageMeshes.has(fId)) continue;
+        const spot = map.sabotageFixes.find((s) => s.id === fId);
+        if (!spot) continue;
+        const m = buildTaskMarker(0xd4655a);
+        m.position.set(spot.x, 0, spot.z);
+        this.dynamicGroup.add(m);
+        this.sabotageMeshes.set(fId, m);
+      }
+    }
+
+    // Animate sliding classroom doors: tucked wide open normally, shut tightly during door_lock sabotage!
+    const locked = new Set(this.snap.sabotage?.lockedDoorIds ?? []);
+    for (const [id, entry] of this.doorMeshes.entries()) {
+      const isLocked = locked.has(id);
+      const panelB = entry.group.getObjectByName('door_panel_b');
+      if (panelB) {
+        const panelW = entry.width * 0.53;
+        const closedX = entry.width / 2 - panelW / 2 - 0.01;
+        const openGap = isLocked ? 0 : Math.min(entry.width * 0.42, entry.width * 0.4);
+        panelB.position.x = closedX - openGap;
+      }
+    }
+  }
+
+  private getActiveColliders() {
+    if (this.snap.screen === 'lobby' || this.snap.screen === 'title') {
+      return { colliders: LOBBY_COLLIDERS, bounds: LOBBY_BOUNDS };
+    }
+    const map = MAPS[this.snap.rules.mapId];
+    const locked = new Set(this.snap.sabotage?.lockedDoorIds ?? []);
+    const doorAABBs: AABB[] = map.doors
+      .filter((d) => locked.has(d.id))
+      .map((d) => ({
+        minX: d.x - (d.axis === 'x' ? d.width / 2 : d.depth / 2),
+        maxX: d.x + (d.axis === 'x' ? d.width / 2 : d.depth / 2),
+        minZ: d.z - (d.axis === 'x' ? d.depth / 2 : d.width / 2),
+        maxZ: d.z + (d.axis === 'x' ? d.depth / 2 : d.width / 2),
+        solidCamera: true,
+      }));
+    return {
+      colliders: [...map.walls, ...map.props, ...doorAABBs],
+      bounds: map.bounds,
+    };
+  }
+
+  private stepSimulation(dt: number) {
+    this.elapsed += dt;
+
+    // Gentle sway on curtains
+    for (let i = 0; i < this.curtains.length; i++) {
+      this.curtains[i].rotation.z = Math.sin(this.elapsed * 0.9 + i * 1.4) * 0.04;
+    }
+
+    // Drift dust / sakura petals
+    if (this.dustPoints) {
+      this.dustPoints.rotation.y += dt * 0.025;
+      this.dustPoints.position.y = Math.sin(this.elapsed * 0.35) * 0.12;
+    }
+    if (this.sakuraPoints) {
+      const attr = this.sakuraPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
+      for (let i = 0; i < attr.count; i++) {
+        let y = attr.getY(i) - dt * 0.75;
+        let x = attr.getX(i) + Math.sin(this.elapsed + i) * dt * 0.4;
+        if (y < 0.2) {
+          y = 7.8;
+          x = (Math.random() - 0.5) * 52;
+        }
+        attr.setXY(i, x, y);
+      }
+      attr.needsUpdate = true;
+    }
+
+    // Spin task/sabotage diamonds
+    this.taskMeshes.forEach((m) => {
+      m.children.forEach((c) => {
+        if (c.userData.spin) {
+          c.rotation.y += dt * 1.8;
+          c.position.y = 1.28 + Math.sin(this.elapsed * 2.8) * 0.1;
+        }
+      });
+    });
+    this.sabotageMeshes.forEach((m) => {
+      m.children.forEach((c) => {
+        if (c.userData.spin) {
+          c.rotation.y += dt * 3.2;
+          c.position.y = 1.28 + Math.sin(this.elapsed * 5.0) * 0.14;
+        }
+      });
+    });
+
+    // Local player movement
+    let moving = false;
+    if (this.snap.allowMovement && !this.snap.editingBlackboard) {
+      let ix = this.joyVec.x;
+      let iy = this.joyVec.y;
+      if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) ix -= 1;
+      if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) ix += 1;
+      if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) iy -= 1;
+      if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) iy += 1;
+
+      const mag = Math.hypot(ix, iy);
+      if (mag > 0.05) {
+        moving = true;
+        ix /= Math.max(1, mag);
+        iy /= Math.max(1, mag);
+        const speed = 5.4;
+        const sinY = Math.sin(this.camYaw);
+        const cosY = Math.cos(this.camYaw);
+        // Move relative to camera horizontal angle
+        const wx = ix * cosY + iy * sinY;
+        const wz = -ix * sinY + iy * cosY;
+
+        const nextX = this.localPos.x + wx * speed * dt;
+        const nextZ = this.localPos.z + wz * speed * dt;
+        const localPlayer = this.snap.players.find((p) => p.id === this.snap.localPlayerId);
+        const isGhost = localPlayer && !localPlayer.alive && this.snap.screen === 'playing';
+
+        if (isGhost) {
+          const { bounds } = this.getActiveColliders();
+          this.localPos.x = Math.max(bounds.minX + 0.5, Math.min(bounds.maxX - 0.5, nextX));
+          this.localPos.z = Math.max(bounds.minZ + 0.5, Math.min(bounds.maxZ - 0.5, nextZ));
+        } else {
+          const { colliders, bounds } = this.getActiveColliders();
+          const res = moveWithCollisions(nextX, nextZ, 0.42, colliders, bounds);
+          this.localPos.x = res.x;
+          this.localPos.z = res.z;
+        }
+        this.bobPhase += dt * 11.5;
+
+        this.footstepAccum += dt * speed;
+        if (this.footstepAccum > 1.85) {
+          this.footstepAccum = 0;
+          const isOutdoor = this.currentEnvKey !== 'lobby' && MAPS[this.snap.rules.mapId].outdoor;
+          schoolAudio.playFootstep(isOutdoor);
+        }
+      }
+    }
+    // In FPS mode, character facing always matches camera look direction!
+    this.localPos.yaw = this.camYaw + Math.PI;
+
+    // Update lamp to follow player
+    this.playerLamp.position.set(this.localPos.x, 2.5, this.localPos.z);
+
+    // Animate all student rigs
+    for (const p of this.snap.players) {
+      const entry = this.actors.get(p.id);
+      if (!entry) continue;
+      const isLocal = p.id === this.snap.localPlayerId;
+      const isMoving = isLocal ? moving : p.moving;
+      const isWriting = p.editingBoard || (isLocal && this.snap.editingBlackboard);
+
+      if (isLocal) {
+        const showLocalBody = this.faceInspectMode || this.snap.editingBlackboard;
+        entry.rig.root.visible = this.snap.screen !== 'title' && showLocalBody;
+        entry.rig.root.position.set(this.localPos.x, 0, this.localPos.z);
+        entry.rig.root.rotation.y = this.localPos.yaw;
+      } else {
+        entry.rig.root.position.lerp(_v3.set(p.x, 0, p.z), 1 - Math.exp(-10 * dt));
+      }
+
+      // Natural periodic blinking animation!
+      if (this.elapsed >= entry.nextBlinkAt) {
+        entry.blinkUntil = this.elapsed + 0.13;
+        entry.nextBlinkAt = this.elapsed + 2.8 + Math.random() * 3.2;
+      }
+      entry.rig.setBlink(this.elapsed < entry.blinkUntil);
+
+      if (isWriting) {
+        // Host chalk-writing animation facing blackboard!
+        entry.rig.root.position.set(0, 0, -4.18);
+        entry.rig.root.rotation.y = Math.PI;
+        entry.rig.armR.rotation.x = -1.35 + Math.sin(this.elapsed * 5.2) * 0.14;
+        entry.rig.armR.rotation.z = Math.cos(this.elapsed * 3.8) * 0.18;
+        entry.rig.elbowR.rotation.x = -0.35;
+        entry.rig.armL.rotation.x = -0.25;
+        entry.rig.elbowL.rotation.x = -0.15;
+        entry.rig.legL.rotation.x = 0;
+        entry.rig.legR.rotation.x = 0;
+        entry.rig.kneeL.rotation.x = 0;
+        entry.rig.kneeR.rotation.x = 0;
+        entry.rig.bodyGroup.position.y = Math.sin(this.elapsed * 2.2) * 0.012;
+      } else if (isMoving) {
+        entry.walkPhase += dt * 11.2;
+        const s = Math.sin(entry.walkPhase);
+        entry.rig.legL.rotation.x = s * 0.5;
+        entry.rig.legR.rotation.x = -s * 0.5;
+        entry.rig.kneeL.rotation.x = Math.max(0, -s) * 0.62;
+        entry.rig.kneeR.rotation.x = Math.max(0, s) * 0.62;
+        entry.rig.armL.rotation.x = -s * 0.44;
+        entry.rig.armR.rotation.x = s * 0.44;
+        entry.rig.elbowL.rotation.x = -0.18 - Math.max(0, -s) * 0.25;
+        entry.rig.elbowR.rotation.x = -0.18 - Math.max(0, s) * 0.25;
+        entry.rig.armR.rotation.z = 0;
+        entry.rig.bodyGroup.position.y = Math.abs(Math.cos(entry.walkPhase)) * 0.04;
+        if (entry.rig.hairTailGroup) {
+          entry.rig.hairTailGroup.rotation.x = 0.18 + Math.abs(s) * 0.16;
+          entry.rig.hairTailGroup.rotation.z = s * 0.12;
+        }
+      } else {
+        // Gentle idle breathing & hair sway
+        const settle = Math.exp(-10 * dt);
+        entry.rig.legL.rotation.x *= settle;
+        entry.rig.legR.rotation.x *= settle;
+        entry.rig.kneeL.rotation.x *= settle;
+        entry.rig.kneeR.rotation.x *= settle;
+        entry.rig.armL.rotation.x *= settle;
+        entry.rig.armR.rotation.x *= settle;
+        entry.rig.elbowL.rotation.x = THREE.MathUtils.lerp(entry.rig.elbowL.rotation.x, -0.08, 1 - settle);
+        entry.rig.elbowR.rotation.x = THREE.MathUtils.lerp(entry.rig.elbowR.rotation.x, -0.08, 1 - settle);
+        entry.rig.armR.rotation.z = 0;
+        entry.rig.bodyGroup.position.y = Math.sin(this.elapsed * 2.0 + entry.walkPhase) * 0.012;
+        if (entry.rig.hairTailGroup) {
+          entry.rig.hairTailGroup.rotation.x = Math.sin(this.elapsed * 1.6 + entry.walkPhase) * 0.04;
+          entry.rig.hairTailGroup.rotation.z = Math.cos(this.elapsed * 1.2 + entry.walkPhase) * 0.045;
+        }
+      }
+    }
+
+    // Report local position at ~12Hz
+    this.moveReportAccum += dt;
+    if (this.moveReportAccum >= 0.08 && this.snap.screen !== 'title') {
+      this.moveReportAccum = 0;
+      const roomName =
+        this.currentEnvKey === 'lobby'
+          ? '2年B組（放課後）'
+          : getRoomNameAt(MAPS[this.snap.rules.mapId], this.localPos.x, this.localPos.z);
+      this.callbacks.onLocalMove(this.localPos.x, this.localPos.z, this.localPos.yaw, moving, roomName);
+    }
+
+    // Smooth camera choreography (FPS eye-level by default, V key for front face inspection!)
+    const damp = 1 - Math.exp(-10 * dt);
+    if (this.snap.screen === 'title') {
+      // Gentle atmospheric sunset classroom pan showcasing blackboard, sliding door, sunset window & ceiling lamps
+      const px = Math.sin(this.elapsed * 0.2) * 1.4 - 0.1;
+      const pz = 5.45 + Math.cos(this.elapsed * 0.16) * 0.35;
+      this.camera.position.lerp(_camPos.set(px, 2.28, pz), damp * 0.6);
+      this.camera.lookAt(_camTarget.set(0.85, 1.85, -3.5));
+    } else if (this.snap.editingBlackboard && this.currentEnvKey === 'lobby') {
+      // Smooth zoom right up to the live chalk blackboard!
+      this.camera.position.lerp(_camPos.set(0, 2.25, -0.35), damp);
+      this.camera.lookAt(_camTarget.set(0, 2.22, -5.0));
+    } else if (this.faceInspectMode) {
+      // Front-facing inspection camera (shows your friendly black-dot-eye character & uniform!)
+      const fx = Math.sin(this.localPos.yaw);
+      const fz = Math.cos(this.localPos.yaw);
+      const dist = 1.38;
+      const cx = this.localPos.x + fx * dist;
+      const cz = this.localPos.z + fz * dist;
+      this.camera.position.lerp(_camPos.set(cx, 1.34, cz), damp);
+      this.camera.lookAt(_camTarget.set(this.localPos.x, 1.24, this.localPos.z));
+    } else {
+      // True First-Person Shooter (FPS) eye-level camera!
+      const bobY = moving ? Math.abs(Math.sin(this.bobPhase)) * 0.036 : Math.sin(this.elapsed * 1.8) * 0.007;
+      const eyeY = 1.44 + bobY;
+      this.camera.position.set(this.localPos.x, eyeY, this.localPos.z);
+
+      const cosP = Math.cos(this.camPitch);
+      const lookX = -Math.sin(this.camYaw) * cosP;
+      const lookY = Math.sin(this.camPitch);
+      const lookZ = -Math.cos(this.camYaw) * cosP;
+      _camTarget.set(this.localPos.x + lookX, eyeY + lookY, this.localPos.z + lookZ);
+      this.camera.lookAt(_camTarget);
+    }
+
+    // Project 3D name labels & speech bubbles (throttled ~12Hz)
+    this.labelAccum += dt;
+    if (this.labelAccum >= 0.08 && this.snap.screen !== 'title') {
+      this.labelAccum = 0;
+      this.camera.updateMatrixWorld();
+      this.emitLabels();
+    }
+  }
+
+  private emitLabels() {
+    const w = this.container.clientWidth || 1;
+    const h = this.container.clientHeight || 1;
+    const now = Date.now();
+    const out: LabelProjection[] = [];
+    const localPlayer = this.snap.players.find((p) => p.id === this.snap.localPlayerId);
+    const localIsAlive = localPlayer?.alive ?? true;
+
+    for (const p of this.snap.players) {
+      const isLocal = p.id === this.snap.localPlayerId;
+      // Don't float our own name tag in front of our eyes in FPS mode!
+      if (isLocal && !this.faceInspectMode && !this.snap.editingBlackboard) continue;
+      if (!p.alive && localIsAlive && !isLocal) continue;
+      const entry = this.actors.get(p.id);
+      if (!entry) continue;
+      _v3.copy(entry.rig.root.position);
+      _v3.y += 1.82;
+      const dist = _v3.distanceTo(this.camera.position);
+      if (dist > 28) continue;
+
+      _v3b.copy(_v3).project(this.camera);
+      if (_v3b.z < -1 || _v3b.z > 1) continue;
+
+      const sx = (_v3b.x * 0.5 + 0.5) * w;
+      const sy = (-_v3b.y * 0.5 + 0.5) * h;
+      const opacity = THREE.MathUtils.clamp(1.25 - dist / 24, 0.25, 1);
+      const scale = THREE.MathUtils.clamp(1.08 - dist * 0.022, 0.72, 1.0);
+
+      out.push({
+        id: p.id,
+        name: p.name,
+        color: p.appearance.color,
+        x: sx,
+        y: sy,
+        opacity,
+        scale,
+        alive: p.alive,
+        isHost: p.isHost,
+        isLocal: p.id === this.snap.localPlayerId,
+        bubbleText: p.bubbleUntil && p.bubbleUntil > now ? p.bubbleText : undefined,
+      });
+    }
+
+    // Victim body labels
+    for (const v of this.snap.victims) {
+      if (v.reported) continue;
+      _v3.set(v.x, 2.0, v.z);
+      const dist = _v3.distanceTo(this.camera.position);
+      if (dist > 22) continue;
+      _v3b.copy(_v3).project(this.camera);
+      if (_v3b.z < -1 || _v3b.z > 1) continue;
+      out.push({
+        id: `victim_${v.id}`,
+        name: `${v.playerName}（反省文中）`,
+        color: '#d4655a',
+        x: (_v3b.x * 0.5 + 0.5) * w,
+        y: (-_v3b.y * 0.5 + 0.5) * h,
+        opacity: THREE.MathUtils.clamp(1.2 - dist / 20, 0.35, 1),
+        scale: 0.9,
+        alive: false,
+        isHost: false,
+        isLocal: false,
+        isVictim: true,
+      });
+    }
+
+    this.callbacks.onLabelsUpdate(out);
+  }
+
+  private afterDraw(cb: () => void) {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    if (!gl || !gl.fenceSync) {
+      this.frameId = window.setTimeout(cb, 80);
+      return;
+    }
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    const poll = () => {
+      if (this.disposed) {
+        if (sync) gl.deleteSync(sync);
+        return;
+      }
+      const state = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
+      if (state === gl.UNSIGNALED) {
+        this.frameId = window.setTimeout(poll, 5);
+      } else {
+        if (sync) gl.deleteSync(sync);
+        this.frameId = window.setTimeout(cb, 80);
+      }
+    };
+    this.frameId = window.setTimeout(poll, 5);
+  }
+
+  private tick = () => {
+    if (this.disposed) return;
+    const now = performance.now();
+    const rawDt = (now - this.lastTime) / 1000;
+    this.lastTime = now;
+    const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+
+    this.stepSimulation(dt);
+    this.renderer.render(this.scene, this.camera);
+
+    if (this.isSoftwareGl) {
+      this.afterDraw(this.tick);
+    } else {
+      this.frameId = requestAnimationFrame(this.tick);
+    }
+  };
+
+  private onKeyDown = (e: KeyboardEvent) => {
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    this.keys.add(e.code);
+
+    if ((this.snap.screen === 'lobby' || this.snap.screen === 'playing') && e.code === 'KeyV') {
+      this.toggleFaceInspectMode();
+    }
+
+    if (this.snap.screen === 'playing') {
+      if (e.code === 'KeyE') this.callbacks.onQuickAction('task');
+      if (e.code === 'KeyR') this.callbacks.onQuickAction('report');
+      if (e.code === 'KeyQ') this.callbacks.onQuickAction('kill');
+      if (e.code === 'KeyF') this.callbacks.onQuickAction('emergency');
+      if (e.code === 'KeyC') this.callbacks.onQuickAction('photo');
+    }
+  };
+
+  private onKeyUp = (e: KeyboardEvent) => {
+    this.keys.delete(e.code);
+  };
+
+  private onBlur = () => {
+    this.keys.clear();
+    this.touchDragging = false;
+    this.activeTouchId = null;
+    this.joyVec.x = 0;
+    this.joyVec.y = 0;
+  };
+
+  private onPointerLockChange = () => {
+    this.pointerLocked = document.pointerLockElement === this.renderer.domElement;
+    this.callbacks.onPointerLockChange?.(this.pointerLocked);
+  };
+
+  private onPointerLockError = () => {
+    this.pointerLocked = false;
+    this.callbacks.onPointerLockChange?.(false);
+  };
+
+  private onMouseMove = (e: MouseEvent) => {
+    if (!this.pointerLocked || !this.snap.allowMovement || this.snap.editingBlackboard) return;
+    const sens = 0.0024 * this.snap.cameraSensitivity;
+    this.camYaw -= e.movementX * sens;
+    this.camPitch = THREE.MathUtils.clamp(this.camPitch - e.movementY * sens, -1.05, 0.92);
+  };
+
+  private onCanvasClick = (e: MouseEvent) => {
+    if (e.target !== this.renderer.domElement) return;
+    schoolAudio.unlock();
+    this.requestFpsLock();
+  };
+
+  private onTouchStart = (e: TouchEvent) => {
+    if (e.target !== this.renderer.domElement) return;
+    schoolAudio.unlock();
+    const t = Array.from(e.changedTouches).find((tt) => tt.clientX > window.innerWidth * 0.4);
+    if (!t) return;
+    this.touchDragging = true;
+    this.activeTouchId = t.identifier;
+    this.lastTouchX = t.clientX;
+    this.lastTouchY = t.clientY;
+  };
+
+  private onTouchMove = (e: TouchEvent) => {
+    if (!this.touchDragging || this.activeTouchId === null) return;
+    const t = Array.from(e.changedTouches).find((tt) => tt.identifier === this.activeTouchId);
+    if (!t) return;
+    const dx = t.clientX - this.lastTouchX;
+    const dy = t.clientY - this.lastTouchY;
+    this.lastTouchX = t.clientX;
+    this.lastTouchY = t.clientY;
+    const sens = 0.0052 * this.snap.cameraSensitivity;
+    this.camYaw -= dx * sens;
+    this.camPitch = THREE.MathUtils.clamp(this.camPitch - dy * sens, -0.95, 0.85);
+  };
+
+  private onTouchEnd = (e: TouchEvent) => {
+    if (this.activeTouchId === null) return;
+    const ended = Array.from(e.changedTouches).some((tt) => tt.identifier === this.activeTouchId);
+    if (ended) {
+      this.touchDragging = false;
+      this.activeTouchId = null;
+    }
+  };
+
+  private bindEvents() {
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onBlur);
+    document.addEventListener('pointerlockchange', this.onPointerLockChange);
+    document.addEventListener('pointerlockerror', this.onPointerLockError);
+    document.addEventListener('mousemove', this.onMouseMove);
+    this.renderer.domElement.addEventListener('click', this.onCanvasClick);
+    this.renderer.domElement.addEventListener('touchstart', this.onTouchStart, { passive: true });
+    window.addEventListener('touchmove', this.onTouchMove, { passive: true });
+    window.addEventListener('touchend', this.onTouchEnd);
+    window.addEventListener('touchcancel', this.onTouchEnd);
+
+    this.resizeObserver = new ResizeObserver(() => {
+      if (this.disposed) return;
+      const w = Math.max(1, this.container.clientWidth);
+      const h = Math.max(1, this.container.clientHeight);
+      this.camera.aspect = w / h;
+      this.camera.updateProjectionMatrix();
+      this.renderer.setSize(w, h);
+    });
+    this.resizeObserver.observe(this.container);
+  }
+
+  public dispose() {
+    this.disposed = true;
+    cancelAnimationFrame(this.frameId);
+    window.clearTimeout(this.frameId);
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('blur', this.onBlur);
+    document.removeEventListener('pointerlockchange', this.onPointerLockChange);
+    document.removeEventListener('pointerlockerror', this.onPointerLockError);
+    document.removeEventListener('mousemove', this.onMouseMove);
+    this.renderer.domElement.removeEventListener('click', this.onCanvasClick);
+    this.renderer.domElement.removeEventListener('touchstart', this.onTouchStart);
+    window.removeEventListener('touchmove', this.onTouchMove);
+    window.removeEventListener('touchend', this.onTouchEnd);
+    window.removeEventListener('touchcancel', this.onTouchEnd);
+    if (document.pointerLockElement === this.renderer.domElement) {
+      try {
+        document.exitPointerLock?.();
+      } catch {
+        // Ignore
+      }
+    }
+    this.resizeObserver?.disconnect();
+
+    this.actors.forEach((entry) => entry.rig.dispose());
+    this.actors.clear();
+    this.clearGroup(this.worldGroup);
+    this.clearGroup(this.dynamicGroup);
+    this.clearGroup(this.particlesGroup);
+    this.textures.dispose();
+    this.renderer.dispose();
+  }
+}
