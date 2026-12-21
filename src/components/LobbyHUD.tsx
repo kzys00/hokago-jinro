@@ -311,7 +311,7 @@ export const LobbyHUD: React.FC<Props> = ({
                   <span className="w-20 text-[#f1efea]/70 text-sm">タスク数</span>
                   <button
                     type="button"
-                    onClick={() => onUpdateRules({ ...rules, taskCount: Math.max(2, rules.taskCount - 1) })}
+                    onClick={() => onUpdateRules({ ...rules, taskCount: Math.max(3, rules.taskCount - 1) })}
                     className="h-8 w-8 rounded border border-[#f1efea]/30 hover:bg-white/10 cursor-pointer"
                   >
                     −
@@ -321,7 +321,7 @@ export const LobbyHUD: React.FC<Props> = ({
                   </span>
                   <button
                     type="button"
-                    onClick={() => onUpdateRules({ ...rules, taskCount: Math.min(6, rules.taskCount + 1) })}
+                    onClick={() => onUpdateRules({ ...rules, taskCount: Math.min(10, rules.taskCount + 1) })}
                     className="h-8 w-8 rounded border border-[#f1efea]/30 hover:bg-white/10 cursor-pointer"
                   >
                     ＋

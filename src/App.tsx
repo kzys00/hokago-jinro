@@ -5,6 +5,7 @@ import {
   AppScreen,
   AssignedTask,
   ChatMessage,
+  DebugBotPath,
   GameResult,
   GameSettings,
   LabelProjection,
@@ -17,9 +18,17 @@ import {
   RoleRevealInfo,
   SabotageType,
   SeerReport,
+  TaskKind,
   WitnessEvent,
 } from './game/types';
-import { MAPS, getRoomNameAt } from './game/maps';
+import { ALL_TASKS_CATALOG, MAPS, getRoomNameAt } from './game/maps';
+import {
+  BotMotionState,
+  EMERGENCY_INTERACT_RADIUS,
+  createBotMotionState,
+  getMapAllColliders,
+  stepBotSteering,
+} from './game/ai';
 import {
   BOT_NAMES,
   assignRoles,
@@ -129,6 +138,8 @@ export default function App() {
   const [roleCooldown, setRoleCooldown] = useState(0);
   const [sabotageCooldown, setSabotageCooldown] = useState(0);
   const [nightSubmitted, setNightSubmitted] = useState(false);
+  const [debugVisualize, setDebugVisualize] = useState(false);
+  const [myLastProtectedId, setMyLastProtectedId] = useState<string | null>(null);
 
   const [settings, setSettings] = useState<GameSettings>({
     volume: 0.55,
@@ -146,12 +157,15 @@ export default function App() {
   const witnessesRef = useRef<WitnessEvent[]>([]);
   const killsByPlayerRef = useRef<Record<string, number>>({});
   const protectsByPlayerRef = useRef<Record<string, number>>({});
-  const botTargetRef = useRef<Record<string, string>>({});
+  const botMotionsRef = useRef<Record<string, BotMotionState>>({});
+  const debugBotPathsRef = useRef<DebugBotPath[]>([]);
+  const lastProtectedByActorRef = useRef<Record<string, string>>({});
   const botKillCdRef = useRef<Record<string, number>>({});
   const nightActionsRef = useRef<Record<string, { action: string; targetId?: string }>>({});
   const countdownTimerRef = useRef<number | null>(null);
   const roleRevealTimerRef = useRef<number | null>(null);
   const morningTimerRef = useRef<number | null>(null);
+  const lastBreakBeepRef = useRef<number>(999);
   const toastSeqRef = useRef(1);
 
   // Detect touch device (PC must NEVER show virtual joystick!)
@@ -338,25 +352,33 @@ export default function App() {
     witnessesRef.current = [];
     killsByPlayerRef.current = {};
     protectsByPlayerRef.current = {};
-    botTargetRef.current = {};
+    botMotionsRef.current = {};
+    debugBotPathsRef.current = [];
+    lastProtectedByActorRef.current = {};
     botKillCdRef.current = {};
     nightActionsRef.current = {};
+    lastBreakBeepRef.current = 999;
 
     const tasksByPlayer: Record<string, AssignedTask[]> = {};
     let totalTasks = 0;
 
     const updatedPlayers = prev.players.map((p, idx) => {
-      const r = assigned[p.id];
       const tasks = pickTasksForPlayer(prev.rules.mapId, prev.rules.taskCount);
       tasksByPlayer[p.id] = tasks;
-      if (!isWolfRole(r)) totalTasks += tasks.length;
-      const angle = (idx / Math.max(1, prev.players.length)) * Math.PI * 2;
+      // Global progress counts every player's personal assigned tasks (N × playerCount)
+      totalTasks += tasks.length;
+      const angle = Math.PI / 2 + (idx / Math.max(1, prev.players.length)) * Math.PI * 2;
+      const sx = map.spawnCenter.x + Math.cos(angle) * 1.35;
+      const sz = map.spawnCenter.z + Math.sin(angle) * 1.35;
+      if (p.isBot) {
+        botMotionsRef.current[p.id] = createBotMotionState(p.id, sx, sz);
+      }
       return {
         ...p,
         alive: true,
         editingBoard: false,
-        x: map.spawnCenter.x + Math.cos(angle) * 2.2,
-        z: map.spawnCenter.z + Math.sin(angle) * 2.2,
+        x: sx,
+        z: sz,
         yaw: 0,
         moving: false,
         tasksCompleted: 0,
@@ -388,6 +410,7 @@ export default function App() {
     setRoleCooldown(4);
     setSabotageCooldown(10);
     setNightSubmitted(false);
+    setMyLastProtectedId(null);
 
     // Show 3.5-second Role Reveal cut-in
     setRoleReveal({ role: localR, allyNames: localAllyNames });
@@ -428,7 +451,7 @@ export default function App() {
       dayNumber: 1,
       emergencyUsesLeft: 2,
       phaseLabel: cur.rules.modeId === 'night_class' ? '休み時間（昼）' : '文化祭・自由行動',
-      phaseTimer: 65,
+      phaseTimer: 180,
       taskProgressDone: 0,
       taskProgressTotal: totalTasks,
       chat: [
@@ -572,7 +595,6 @@ export default function App() {
       const t = list.find((x) => x.spotId === spotId);
       if (!t || t.completed) return;
       t.completed = true;
-      const isCrew = !isWolfRole(rolesRef.current[playerId]);
 
       if (playerId === myIdRef.current) {
         setMyTasks([...list]);
@@ -584,7 +606,7 @@ export default function App() {
           players: prev.players.map((p) =>
             p.id === playerId ? { ...p, tasksCompleted: p.tasksCompleted + 1 } : p
           ),
-          taskProgressDone: isCrew ? prev.taskProgressDone + 1 : prev.taskProgressDone,
+          taskProgressDone: prev.taskProgressDone + 1,
         };
         window.setTimeout(() => finalizeGameIfWon(next), 150);
         return next;
@@ -671,7 +693,7 @@ export default function App() {
     const actions = { ...nightActionsRef.current };
     nightActionsRef.current = {};
 
-    // Bot night actions
+    // Bot night actions (with consecutive-protect rule for monitor)
     for (const p of cur.players) {
       if (!p.isBot || !p.alive) continue;
       const r = rolesRef.current[p.id];
@@ -682,7 +704,10 @@ export default function App() {
         const t = targets[Math.floor(Math.random() * targets.length)] ?? others[0];
         actions[p.id] = { action: 'kill', targetId: t.id };
       } else if (r === 'monitor') {
-        const t = others[Math.floor(Math.random() * others.length)];
+        const prevProt = lastProtectedByActorRef.current[p.id];
+        const valid = others.filter((x) => x.id !== prevProt);
+        const pool = valid.length > 0 ? valid : others;
+        const t = pool[Math.floor(Math.random() * pool.length)];
         actions[p.id] = { action: 'protect', targetId: t.id };
       }
     }
@@ -691,6 +716,8 @@ export default function App() {
     for (const [actorId, act] of Object.entries(actions)) {
       if (act.action === 'protect' && act.targetId) {
         protectedMap.set(act.targetId, actorId);
+        lastProtectedByActorRef.current[actorId] = act.targetId;
+        if (actorId === myIdRef.current) setMyLastProtectedId(act.targetId);
       }
     }
 
@@ -956,12 +983,18 @@ export default function App() {
           }
         }
 
-        // Day -> Night transition in `night_class` mode
+        // Day -> Night transition in `night_class` mode (3-minute break 03:00 -> 00:00!)
         let nextTimer = cur.phaseTimer;
         if (cur.rules.modeId === 'night_class') {
           nextTimer = Math.max(0, cur.phaseTimer - 0.5);
+          const ceilSec = Math.ceil(nextTimer);
+          if (ceilSec <= 10 && ceilSec >= 1 && ceilSec !== lastBreakBeepRef.current) {
+            lastBreakBeepRef.current = ceilSec;
+            schoolAudio.playCountdownTick(false);
+          }
           if (nextTimer <= 0) {
             schoolAudio.playSchoolChime(false);
+            lastBreakBeepRef.current = 999;
             setNightSubmitted(false);
             nightActionsRef.current = {};
             commitState((prev) => ({
@@ -969,35 +1002,47 @@ export default function App() {
               screen: 'night',
               isNight: true,
               phaseLabel: '授業時間（夜）',
-              phaseTimer: 16,
+              phaseTimer: 40,
               sabotage: null,
             }));
             return;
           }
         }
 
-        // Move AI NPC bots along waypoint graph!
+        // Smooth BFS Steering AI for all NPC bots (uses formal emergency button + wall colliders!)
+        const activeColliders = getMapAllColliders(map, nextSab?.lockedDoorIds ?? []);
+        const actorPosList = cur.players.filter((x) => x.alive).map((x) => ({ id: x.id, x: x.x, z: x.z }));
+        const nextDebugPaths: DebugBotPath[] = [];
+        const wpById = new Map(map.waypoints.map((w) => [w.id, w]));
+
         const nextPlayers = cur.players.map((p) => {
           if (!p.isBot || !p.alive) return p;
-          let targetWpId = botTargetRef.current[p.id];
-          let wp = map.waypoints.find((w) => w.id === targetWpId);
-          if (!wp || Math.hypot(wp.x - p.x, wp.z - p.z) < 1.1) {
-            const curWp = wp ?? map.waypoints[Math.floor(Math.random() * map.waypoints.length)];
-            const nextId = curWp.neighbors[Math.floor(Math.random() * curWp.neighbors.length)];
-            botTargetRef.current[p.id] = nextId;
-            wp = map.waypoints.find((w) => w.id === nextId) ?? curWp;
+          let motion = botMotionsRef.current[p.id];
+          if (!motion) {
+            motion = createBotMotionState(p.id, p.x, p.z);
+            botMotionsRef.current[p.id] = motion;
           }
-          const dx = wp.x - p.x;
-          const dz = wp.z - p.z;
-          const d = Math.hypot(dx, dz) || 1;
-          const step = Math.min(d, 1.85);
-          const nx = p.x + (dx / d) * step;
-          const nz = p.z + (dz / d) * step;
+          const steered = stepBotSteering({
+            bot: p,
+            motion,
+            map,
+            colliders: activeColliders,
+            otherActors: actorPosList,
+            dt: 0.5,
+          });
+
+          // Track debug path polyline for visualizer overlay
+          const pts: Array<{ x: number; z: number }> = [{ x: steered.x, z: steered.z }];
+          for (const wid of motion.path) {
+            const w = wpById.get(wid);
+            if (w) pts.push({ x: w.x, z: w.z });
+          }
+          nextDebugPaths.push({ id: p.id, points: pts });
 
           // Record casual sightings for realistic meeting testimony
           if (Math.random() < 0.08) {
             const seen = cur.players.find(
-              (other) => other.id !== p.id && other.alive && Math.hypot(other.x - nx, other.z - nz) < 6.0
+              (other) => other.id !== p.id && other.alive && Math.hypot(other.x - steered.x, other.z - steered.z) < 6.0
             );
             if (seen) {
               witnessesRef.current.push({
@@ -1005,7 +1050,7 @@ export default function App() {
                 observerId: p.id,
                 targetId: seen.id,
                 targetName: seen.name,
-                roomName: getRoomNameAt(map, nx, nz),
+                roomName: getRoomNameAt(map, steered.x, steered.z),
               });
               if (witnessesRef.current.length > 60) witnessesRef.current.shift();
             }
@@ -1013,14 +1058,18 @@ export default function App() {
 
           return {
             ...p,
-            x: nx,
-            z: nz,
-            yaw: Math.atan2(dx, dz),
-            moving: true,
+            x: steered.x,
+            z: steered.z,
+            yaw: steered.yaw,
+            moving: steered.moving,
+            history: steered.arrivedGoal
+              ? [...(p.history ?? []).slice(-3), getRoomNameAt(map, steered.x, steered.z)]
+              : p.history,
           };
         });
+        debugBotPathsRef.current = nextDebugPaths;
 
-        // AI wolf kill attempt in `festival_realtime`
+        // AI wolf kill attempt in `festival_realtime` ONLY (never during `night_class` break!)
         if (cur.rules.modeId === 'festival_realtime') {
           for (const b of nextPlayers) {
             if (!b.isBot || !b.alive || !isWolfRole(rolesRef.current[b.id])) continue;
@@ -1051,10 +1100,18 @@ export default function App() {
         }));
       }
 
-      // Night timer
+      // Night timer — auto-advances early once all alive human role actors submit!
       if (cur.screen === 'night') {
         const nextT = cur.phaseTimer - 0.5;
-        if (nextT <= 0) {
+        const aliveHumanRoleActors = cur.players.filter((p) => {
+          if (!p.alive || p.isBot) return false;
+          const r = rolesRef.current[p.id];
+          return r === 'saboteur' || r === 'seer' || r === 'monitor';
+        });
+        const allHumansSubmitted = aliveHumanRoleActors.every((p) =>
+          Boolean(nightActionsRef.current[p.id])
+        );
+        if (nextT <= 0 || allHumansSubmitted) {
           resolveNightHost();
         } else {
           commitState((prev) => ({ ...prev, phaseTimer: nextT }));
@@ -1143,10 +1200,10 @@ export default function App() {
               isNight: false,
               dayNumber: prev.dayNumber + 1,
               phaseLabel: prev.rules.modeId === 'night_class' ? '休み時間（昼）' : '文化祭・自由行動',
-              phaseTimer: 45,
+              phaseTimer: 180,
               players: prev.players.map((p, idx) => {
-                const a = (idx / Math.max(1, prev.players.length)) * Math.PI * 2;
-                return { ...p, x: map.spawnCenter.x + Math.cos(a) * 2.1, z: map.spawnCenter.z + Math.sin(a) * 2.1 };
+                const a = Math.PI / 2 + (idx / Math.max(1, prev.players.length)) * Math.PI * 2;
+                return { ...p, x: map.spawnCenter.x + Math.cos(a) * 1.35, z: map.spawnCenter.z + Math.sin(a) * 1.35 };
               }),
             }));
           } else {
@@ -1226,7 +1283,10 @@ export default function App() {
 
   const nearbyEmergency = useMemo(() => {
     if (syncState.screen !== 'playing') return false;
-    return Math.hypot(activeMap.emergencyButton.x - localPos.x, activeMap.emergencyButton.z - localPos.z) < 3.0;
+    return (
+      Math.hypot(activeMap.emergencyButton.x - localPos.x, activeMap.emergencyButton.z - localPos.z) <
+      EMERGENCY_INTERACT_RADIUS
+    );
   }, [activeMap.emergencyButton.x, activeMap.emergencyButton.z, localPos.x, localPos.z, syncState.screen]);
 
   const killTarget = useMemo(() => {
@@ -1258,6 +1318,8 @@ export default function App() {
   const handleCompleteTask = useCallback(
     (spotId: string) => {
       setActiveTask(null);
+      // Debug preview launcher tasks use `dbg_preview_` prefix and don't affect real progress
+      if (spotId.startsWith('dbg_preview_')) return;
       if (isHostRef.current) {
         completeTaskHost(myIdRef.current, spotId);
       } else {
@@ -1442,8 +1504,10 @@ export default function App() {
       cameraSensitivity: settings.cameraSensitivity,
       allowMovement: (syncState.screen === 'lobby' || syncState.screen === 'playing') && !activeTask && !settingsOpen && !roleReveal && !morningHR,
       isWolfLocal: isWolfRole(myRole),
+      debugVisualize,
+      debugBotPaths: debugVisualize ? debugBotPathsRef.current : undefined,
     });
-  }, [activeTask, editingBoard, morningHR, myId, myRole, myTasks, roleReveal, settings.cameraSensitivity, settingsOpen, syncState]);
+  }, [activeTask, debugVisualize, editingBoard, morningHR, myId, myRole, myTasks, roleReveal, settings.cameraSensitivity, settingsOpen, syncState]);
 
   // ---------- Entry Flows ----------
   const handlePlaySolo = useCallback(
@@ -1682,17 +1746,51 @@ export default function App() {
           screen: 'playing',
           isNight: false,
           phaseLabel: '休み時間（昼）',
-          phaseTimer: 65,
+          phaseTimer: 180,
         }));
       } else {
+        setNightSubmitted(false);
+        nightActionsRef.current = {};
         commitState((prev) => ({
           ...prev,
           screen: 'night',
           isNight: true,
           phaseLabel: '授業時間（夜）',
-          phaseTimer: 22,
+          phaseTimer: 40,
         }));
       }
+    },
+    onJumpBreakTo5s: () => {
+      lastBreakBeepRef.current = 999;
+      commitState((prev) => ({
+        ...prev,
+        screen: 'playing',
+        isNight: false,
+        rules: { ...prev.rules, modeId: 'night_class' },
+        phaseLabel: '休み時間（昼）',
+        phaseTimer: 5,
+      }));
+    },
+    onCompleteOneMyTask: () => {
+      const nextTodo = myTasks.find((t) => !t.completed);
+      if (nextTodo) completeTaskHost(myIdRef.current, nextTodo.spotId);
+    },
+    myTasks,
+    debugVisualize,
+    onToggleDebugVisualize: () => {
+      setDebugVisualize((v) => !v);
+    },
+    onLaunchTaskPreview: (kind: TaskKind) => {
+      const entry = ALL_TASKS_CATALOG.find((e) => e.kind === kind);
+      setActiveTask({
+        spotId: `dbg_preview_${kind}`,
+        kind,
+        title: entry?.title ?? kind,
+        roomName: entry ? `${entry.mapLabel} / ${entry.roomName}` : 'テスト起動',
+        x: localPos.x,
+        z: localPos.z,
+        completed: false,
+      });
     },
     onTriggerSabotage: (t) => {
       triggerSabotageHost(t);
@@ -1956,6 +2054,9 @@ export default function App() {
           myAlive={myAlive}
           players={syncState.players}
           localPlayerId={myId}
+          allyIds={myAllies}
+          lastProtectedId={myLastProtectedId}
+          seerReports={seerReports}
           remainingSec={syncState.phaseTimer}
           submitted={nightSubmitted}
           onSubmit={(action, targetId) => {

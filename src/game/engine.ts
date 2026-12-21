@@ -1,10 +1,10 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
-  AABB,
   ActiveSabotage,
   AppScreen,
   AssignedTask,
+  DebugBotPath,
   LabelProjection,
   LobbyRules,
   MapId,
@@ -12,6 +12,7 @@ import {
   VictimBody,
 } from './types';
 import { LOBBY_BOUNDS, LOBBY_COLLIDERS, MAPS, getRoomNameAt } from './maps';
+import { DEFAULT_EMERGENCY_RADIUS, getMapAllColliders, lerpAngle } from './ai';
 import { moveWithCollisions } from './rules';
 import { createProceduralTextures, ProceduralTextureSet, renderLobbyBlackboard } from './textures';
 import {
@@ -56,6 +57,8 @@ export interface EngineRenderSnapshot {
   cameraSensitivity: number;
   allowMovement: boolean;
   isWolfLocal?: boolean;
+  debugVisualize?: boolean;
+  debugBotPaths?: DebugBotPath[];
 }
 
 // Pre-allocated scratch vectors to avoid GC inside requestAnimationFrame
@@ -89,6 +92,8 @@ export class SchoolGameEngine {
   private actorsGroup = new THREE.Group();
   private dynamicGroup = new THREE.Group();
   private particlesGroup = new THREE.Group();
+  private debugGroup = new THREE.Group();
+  private debugEnvKey = '';
   private isSoftwareGl: boolean;
   private frameId = 0;
   private disposed = false;
@@ -184,10 +189,10 @@ export class SchoolGameEngine {
     this.keyLight = new THREE.DirectionalLight(0xffcb94, 1.85);
     this.keyLight.position.set(-14, 12, 10);
     this.keyLight.castShadow = !this.isSoftwareGl;
-    this.keyLight.shadow.mapSize.set(1024, 1024);
+    this.keyLight.shadow.mapSize.set(this.isSoftwareGl ? 512 : 2048, this.isSoftwareGl ? 512 : 2048);
     this.keyLight.shadow.camera.near = 1;
-    this.keyLight.shadow.camera.far = 65;
-    const d = 24;
+    this.keyLight.shadow.camera.far = 90;
+    const d = 36;
     this.keyLight.shadow.camera.left = -d;
     this.keyLight.shadow.camera.right = d;
     this.keyLight.shadow.camera.top = d;
@@ -205,7 +210,7 @@ export class SchoolGameEngine {
     this.playerLamp.position.set(0, 2.6, 0);
     this.scene.add(this.playerLamp);
 
-    this.scene.add(this.worldGroup, this.actorsGroup, this.dynamicGroup, this.particlesGroup);
+    this.scene.add(this.worldGroup, this.actorsGroup, this.dynamicGroup, this.particlesGroup, this.debugGroup);
 
     this.ensureEnvironment();
     this.bindEvents();
@@ -259,6 +264,7 @@ export class SchoolGameEngine {
     this.updateBlackboardIfNeeded();
     this.syncActors();
     this.syncDynamicMarkers();
+    this.syncDebugOverlay();
     this.updateAtmosphere();
   }
 
@@ -769,28 +775,40 @@ export class SchoolGameEngine {
       ground.receiveShadow = true;
       g.add(ground);
 
-      // Court surface & chalk lines
+      // Court surface & chalk lines (west side of 54x42 schoolyard)
       const court = new THREE.Mesh(
-        new THREE.PlaneGeometry(15, 19),
+        new THREE.PlaneGeometry(15, 16),
         new THREE.MeshStandardMaterial({ color: 0x7f9394, roughness: 0.86 })
       );
       court.rotation.x = -Math.PI / 2;
-      court.position.set(-16, 0.025, -6);
+      court.position.set(-16, 0.025, -5);
       court.receiveShadow = true;
       g.add(court);
 
-      // Sandpit
+      // Sandpit (east north)
       const sand = new THREE.Mesh(
         new THREE.BoxGeometry(10, 0.14, 7),
         new THREE.MeshStandardMaterial({ color: 0xd9c29c, roughness: 0.98 })
       );
-      sand.position.set(16, 0.04, -12);
+      sand.position.set(16.5, 0.04, -10.5);
       sand.receiveShadow = true;
       g.add(sand);
 
+      // Horizontal bar (鉄棒)
+      const barMat = new THREE.MeshStandardMaterial({ color: 0x4b5c6b, roughness: 0.35, metalness: 0.72 });
+      for (const px of [10.4, 12.0, 13.6]) {
+        const post = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 1.5, 8), barMat);
+        post.position.set(px, 0.75, -14.5);
+        g.add(post);
+      }
+      const crossbar = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 3.2, 8), barMat);
+      crossbar.rotation.z = Math.PI / 2;
+      crossbar.position.set(12.0, 1.42, -14.5);
+      g.add(crossbar);
+
       // Center circle chalk ring
       const circle = new THREE.Mesh(
-        new THREE.RingGeometry(4.2, 4.42, 48),
+        new THREE.RingGeometry(4.2, 4.45, 48),
         new THREE.MeshBasicMaterial({ color: 0xf1efea, side: THREE.DoubleSide })
       );
       circle.rotation.x = -Math.PI / 2;
@@ -799,15 +817,15 @@ export class SchoolGameEngine {
 
       // Track oval lines
       const trackRect = new THREE.Mesh(
-        new THREE.RingGeometry(11.5, 11.75, 48),
-        new THREE.MeshBasicMaterial({ color: 0xf1efea, side: THREE.DoubleSide, transparent: true, opacity: 0.72 })
+        new THREE.RingGeometry(10.8, 11.08, 48),
+        new THREE.MeshBasicMaterial({ color: 0xf1efea, side: THREE.DoubleSide, transparent: true, opacity: 0.76 })
       );
       trackRect.rotation.x = -Math.PI / 2;
-      trackRect.scale.set(1.9, 0.55, 1);
-      trackRect.position.set(0, 0.028, 14);
+      trackRect.scale.set(1.9, 0.52, 1);
+      trackRect.position.set(0, 0.028, 13.0);
       g.add(trackRect);
 
-      // Chain-link perimeter fences (posts + rails)
+      // Chain-link perimeter fences (54m × 42m)
       const postMat = new THREE.MeshStandardMaterial({ color: 0x5c6870, roughness: 0.4, metalness: 0.72 });
       const meshFenceMat = new THREE.MeshStandardMaterial({
         color: 0x7d8a92,
@@ -816,10 +834,10 @@ export class SchoolGameEngine {
         side: THREE.DoubleSide,
       });
       const fenceSpecs: Array<[number, number, number, number, number]> = [
-        [0, 1.4, -24, 56, 0],
-        [0, 1.4, 24, 56, 0],
-        [-28, 1.4, 0, 48, Math.PI / 2],
-        [28, 1.4, 0, 48, Math.PI / 2],
+        [0, 1.4, -21, 54, 0],
+        [0, 1.4, 21, 54, 0],
+        [-27, 1.4, 0, 42, Math.PI / 2],
+        [27, 1.4, 0, 42, Math.PI / 2],
       ];
       for (const [fx, fy, fz, len, ry] of fenceSpecs) {
         const panel = new THREE.Mesh(new THREE.PlaneGeometry(len, 2.8), meshFenceMat);
@@ -836,16 +854,16 @@ export class SchoolGameEngine {
       const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c4637, roughness: 0.92 });
       const petalMat = new THREE.MeshStandardMaterial({ color: 0xf1b8c2, roughness: 0.78 });
       const treeSpots: [number, number][] = [
-        [-20, -20],
-        [-10, -20],
-        [11, -20],
-        [21, -20],
+        [-20, -17.6],
+        [-10, -17.6],
+        [10, -17.6],
+        [20, -17.6],
         [-34, -14],
         [-35, 10],
         [34, -8],
         [35, 14],
-        [-12, -32],
-        [8, -33],
+        [-12, -30],
+        [8, -31],
       ];
       for (const [tx, tz] of treeSpots) {
         const tree = buildCherryTree(trunkMat, petalMat);
@@ -855,34 +873,34 @@ export class SchoolGameEngine {
 
       // Basketball hoops
       const h1 = buildBasketballHoop();
-      h1.position.set(-16, 0, -15);
+      h1.position.set(-16, 0, -13);
       const h2 = buildBasketballHoop();
-      h2.position.set(-16, 0, 3);
+      h2.position.set(-16, 0, 2.8);
       h2.rotation.y = Math.PI;
       g.add(h1, h2);
 
       // Sports equipment shed (体育倉庫)
       const shedMat = new THREE.MeshStandardMaterial({ color: 0xcfc6b8, roughness: 0.85 });
       const roofMat = new THREE.MeshStandardMaterial({ color: 0x4b5c6b, roughness: 0.5, metalness: 0.25 });
-      const shed = new THREE.Mesh(new THREE.BoxGeometry(6, 3.2, 6), shedMat);
+      const shed = new THREE.Mesh(new THREE.BoxGeometry(5.8, 3.2, 6.0), shedMat);
       shed.position.set(22.5, 1.6, 7.5);
       shed.castShadow = true;
       shed.receiveShadow = true;
-      const roof = new THREE.Mesh(new THREE.BoxGeometry(6.8, 0.35, 6.8), roofMat);
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(6.6, 0.35, 6.8), roofMat);
       roof.position.set(22.5, 3.35, 7.5);
       g.add(shed, roof);
 
-      // Benches
+      // Benches along sakura walkway
       const benchMat = new THREE.MeshStandardMaterial({ color: 0x8f6b4a, roughness: 0.75 });
-      for (const bx of [-4.2, 4.2]) {
-        const b = new THREE.Mesh(new THREE.BoxGeometry(3.8, 0.14, 0.9), benchMat);
-        b.position.set(bx, 0.5, -19.8);
+      for (const bx of [-4.8, 4.8]) {
+        const b = new THREE.Mesh(new THREE.BoxGeometry(4.0, 0.16, 1.0), benchMat);
+        b.position.set(bx, 0.5, -17.9);
         b.castShadow = true;
         g.add(b);
       }
 
       // Falling sakura petals
-      this.sakuraPoints = this.createDustParticles(150, 56, 8, 48, 0xf7cdd4);
+      this.sakuraPoints = this.createDustParticles(150, 54, 8, 42, 0xf7cdd4);
       this.particlesGroup.add(this.sakuraPoints);
     } else {
       // Indoor corridor floor base
@@ -973,40 +991,40 @@ export class SchoolGameEngine {
         const lampMat = new THREE.MeshBasicMaterial({ color: 0xfff8ec });
         this.ceilingLights.push(lampMat);
 
-        // Classrooms: blackboards with chalk tray, clocks, PA speakers, podiums, lockers & room signs
+        // Classrooms (13×11m each, meeting room 12×11m, centered at -25.5/-12.5/0/12.5/25.5)
         const roomMeta: Array<{ x: number; label: string; hasBoard: boolean }> = [
-          { x: -19, label: '1年A組', hasBoard: true },
-          { x: -9.5, label: '1年B組', hasBoard: true },
+          { x: -25.5, label: '1年A組', hasBoard: true },
+          { x: -12.5, label: '1年B組', hasBoard: true },
           { x: 0, label: '会議室', hasBoard: false },
-          { x: 9.5, label: '2年A組', hasBoard: true },
-          { x: 19, label: '2年B組', hasBoard: true },
+          { x: 12.5, label: '2年A組', hasBoard: true },
+          { x: 25.5, label: '2年B組', hasBoard: true },
         ];
         for (const rm of roomMeta) {
-          // Overhead hanging room sign facing the corridor
+          // Overhead hanging room sign facing the wide corridor
           const sign = buildHangingRoomSign(this.textures.createRoomSign(rm.label));
-          sign.position.set(rm.x, 2.9, -0.78);
+          sign.position.set(rm.x, 2.9, -2.76);
           g.add(sign);
 
           // Ceiling fluorescent light in each room
           const roomLamp = buildFluorescentFixture(lampMat);
-          roomLamp.position.set(rm.x, 3.12, -7.2);
+          roomLamp.position.set(rm.x, 3.12, -8.5);
           g.add(roomLamp);
 
           if (rm.hasBoard) {
-            const bb = new THREE.Mesh(new THREE.PlaneGeometry(5.2, 1.9), bbMat);
+            const bb = new THREE.Mesh(new THREE.PlaneGeometry(5.6, 1.95), bbMat);
             bb.position.set(rm.x, 1.85, -13.52);
-            const tray = new THREE.Mesh(new THREE.BoxGeometry(5.4, 0.09, 0.22), woodTrim);
-            tray.position.set(rm.x, 0.88, -13.45);
-            const topF = new THREE.Mesh(new THREE.BoxGeometry(5.4, 0.08, 0.09), woodTrim);
-            topF.position.set(rm.x, 2.82, -13.5);
+            const tray = new THREE.Mesh(new THREE.BoxGeometry(5.8, 0.09, 0.22), woodTrim);
+            tray.position.set(rm.x, 0.86, -13.45);
+            const topF = new THREE.Mesh(new THREE.BoxGeometry(5.8, 0.08, 0.09), woodTrim);
+            topF.position.set(rm.x, 2.84, -13.5);
             const clock = new THREE.Mesh(
               new THREE.CircleGeometry(0.28, 20),
               new THREE.MeshStandardMaterial({ map: this.textures.clockFace, roughness: 0.4, color: 0xffffff })
             );
-            clock.position.set(rm.x, 3.04, -13.48);
+            clock.position.set(rm.x, 3.06, -13.48);
             const speaker = buildSpeakerBox();
             speaker.scale.setScalar(0.8);
-            speaker.position.set(rm.x - 3.0, 2.65, -13.48);
+            speaker.position.set(rm.x - 3.3, 2.65, -13.48);
             const podium = buildTeacherPodium(woodTrim, darkTrim);
             podium.scale.setScalar(0.88);
             podium.position.set(rm.x, 0, -12.35);
@@ -1029,28 +1047,28 @@ export class SchoolGameEngine {
           }
         }
 
-        // Corridor fluorescent fixtures & south corridor sunset windows + sky glow
-        for (const cxLight of [-16, -8, 0, 8, 16]) {
+        // Corridor fluorescent fixtures & south corridor sunset windows + sky glow (6.5m wide corridor)
+        for (const cxLight of [-24, -12, 0, 12, 24]) {
           const hLamp = buildFluorescentFixture(lampMat);
-          hLamp.position.set(cxLight, 3.12, 3.6);
+          hLamp.position.set(cxLight, 3.12, 0.25);
           g.add(hLamp);
         }
         const corSky = new THREE.Mesh(
-          new THREE.PlaneGeometry(54, 8),
+          new THREE.PlaneGeometry(68, 8),
           new THREE.MeshBasicMaterial({ map: this.textures.sunsetSky, color: 0xffffff })
         );
         corSky.rotation.y = Math.PI;
-        corSky.position.set(0, 2.4, 12.2);
+        corSky.position.set(0, 2.4, 6.8);
         g.add(corSky);
-        // Corridor sunset window mullions along south wall
+        // Corridor sunset window mullions along south wall (z = 3.25)
         const corWinMat = new THREE.MeshBasicMaterial({ color: 0xffd5a6, transparent: true, opacity: 0.34 });
-        for (const wx of [-18, -10, -2, 6, 14, 20]) {
-          const winGlow = new THREE.Mesh(new THREE.PlaneGeometry(4.6, 1.5), corWinMat);
+        for (const wx of [-26, -16, -6, 4, 14, 24]) {
+          const winGlow = new THREE.Mesh(new THREE.PlaneGeometry(5.2, 1.55), corWinMat);
           winGlow.rotation.y = Math.PI;
-          winGlow.position.set(wx, 2.15, 8.56);
+          winGlow.position.set(wx, 2.1, 3.25);
           g.add(winGlow);
-          const sill = new THREE.Mesh(new THREE.BoxGeometry(4.8, 0.09, 0.25), woodTrim);
-          sill.position.set(wx, 1.38, 8.5);
+          const sill = new THREE.Mesh(new THREE.BoxGeometry(5.4, 0.09, 0.25), woodTrim);
+          sill.position.set(wx, 1.32, 3.2);
           g.add(sill);
         }
         // Subtle corridor light shafts
@@ -1062,23 +1080,23 @@ export class SchoolGameEngine {
           depthWrite: false,
           side: THREE.DoubleSide,
         });
-        for (const sx of [-14, 0, 14]) {
-          const s = new THREE.Mesh(new THREE.PlaneGeometry(4.2, 6.2), corShaftMat);
-          s.position.set(sx, 1.5, 5.2);
+        for (const sx of [-18, 0, 18]) {
+          const s = new THREE.Mesh(new THREE.PlaneGeometry(4.5, 6.4), corShaftMat);
+          s.position.set(sx, 1.5, 0.4);
           s.rotation.x = -0.82;
           this.lightShafts.push(s);
           g.add(s);
         }
 
-        // Student lockers along corridor wall & neat trash/broom corner
+        // Student lockers along corridor south wall & neat trash/broom corner
         const corLockers = buildDetailedLockerBank(4, 1.48);
-        corLockers.position.set(-14.5, 0, 8.15);
+        corLockers.position.set(-20.5, 0, 2.95);
         corLockers.rotation.y = Math.PI;
         const corLockers2 = buildDetailedLockerBank(4, 1.48);
-        corLockers2.position.set(14.5, 0, 8.15);
+        corLockers2.position.set(20.5, 0, 2.95);
         corLockers2.rotation.y = Math.PI;
         const trash = buildClassroomTrashAndBroom();
-        trash.position.set(-22.4, 0, 7.8);
+        trash.position.set(-29.5, 0, 2.65);
         g.add(corLockers, corLockers2, trash);
 
         // Render desks matching props AABBs
@@ -1088,7 +1106,6 @@ export class SchoolGameEngine {
           const px = (p.minX + p.maxX) / 2;
           const pz = (p.minZ + p.maxZ) / 2;
           if (pw > 3.5) {
-            // Refined meeting table with metal legs
             const mt = new THREE.Mesh(new THREE.BoxGeometry(pw, 0.09, pd), deskWood);
             mt.position.set(px, 0.78, pz);
             mt.castShadow = true;
@@ -1107,15 +1124,32 @@ export class SchoolGameEngine {
           }
         }
       } else {
-        // Special map distinct furniture silhouettes
+        // Special map distinct furniture silhouettes + room signs & fluorescent lamps
+        const spLampMat = new THREE.MeshBasicMaterial({ color: 0xfff8ec });
+        this.ceilingLights.push(spLampMat);
+        const spMeta: Array<{ x: number; z: number; label: string }> = [
+          { x: -14, z: -12, label: '図書室' },
+          { x: 14, z: -12, label: '図工室' },
+          { x: -14, z: 12, label: '音楽室' },
+          { x: 14, z: 12, label: '放送室' },
+        ];
+        for (const sm of spMeta) {
+          const lamp = buildFluorescentFixture(spLampMat);
+          lamp.position.set(sm.x, 3.12, sm.z);
+          g.add(lamp);
+          const sign = buildHangingRoomSign(this.textures.createRoomSign(sm.label));
+          sign.position.set(sm.x, 2.86, sm.z < 0 ? -18.28 : 18.28);
+          if (sm.z > 0) sign.rotation.y = Math.PI;
+          g.add(sign);
+        }
         for (const p of map.props) {
           const pw = p.maxX - p.minX;
           const pd = p.maxZ - p.minZ;
           const px = (p.minX + p.maxX) / 2;
           const pz = (p.minZ + p.maxZ) / 2;
-          const isShelf = px < -10 && pz < -5;
-          const isPiano = px < -10 && pz > 8;
-          const mh = isShelf ? 2.2 : isPiano ? 1.2 : 0.88;
+          const isShelf = px < -6 && pz < -6;
+          const isPiano = px < -6 && pz > 6;
+          const mh = isShelf ? 2.2 : isPiano ? 1.15 : 0.88;
           const col = isPiano ? 0x26262c : isShelf ? 0x73573e : 0xa68362;
           const mesh = new THREE.Mesh(
             new THREE.BoxGeometry(pw, mh, pd),
@@ -1205,7 +1239,7 @@ export class SchoolGameEngine {
       this.scene.background = new THREE.Color(0x141a28);
       this.scene.fog = new THREE.FogExp2(
         0x141a28,
-        isBlackout ? (wolfBoost ? 0.042 : 0.092) : 0.055
+        isBlackout ? (wolfBoost ? 0.032 : 0.078) : 0.042
       );
       this.hemiLight.color.setHex(0x4b5c82);
       this.hemiLight.groundColor.setHex(0x1a1d28);
@@ -1213,13 +1247,13 @@ export class SchoolGameEngine {
       this.keyLight.color.setHex(0x6e85b8);
       this.keyLight.intensity = wolfBoost ? 0.5 : 0.32;
       this.fillLight.intensity = wolfBoost ? 0.28 : 0.16;
-      this.playerLamp.distance = wolfBoost ? 22 : 13;
+      this.playerLamp.distance = wolfBoost ? 24 : 15;
       this.playerLamp.intensity = wolfBoost ? 5.2 : 3.8;
       this.ceilingLights.forEach((m) => m.color.setHex(0x2d3340));
       this.lightShafts.forEach((s) => (s.visible = false));
     } else if (isChalkFog) {
       this.scene.background = new THREE.Color(0xd9d6ce);
-      this.scene.fog = new THREE.FogExp2(0xd9d6ce, 0.082);
+      this.scene.fog = new THREE.FogExp2(0xd9d6ce, 0.068);
       this.hemiLight.color.setHex(0xf4efe6);
       this.hemiLight.groundColor.setHex(0x887f74);
       this.hemiLight.intensity = 0.85;
@@ -1229,7 +1263,7 @@ export class SchoolGameEngine {
       this.lightShafts.forEach((s) => (s.visible = true));
     } else if (outdoorDay) {
       this.scene.background = new THREE.Color(0xe9b08e);
-      this.scene.fog = new THREE.FogExp2(0xe9b08e, 0.014);
+      this.scene.fog = new THREE.FogExp2(0xe9b08e, 0.0085);
       this.hemiLight.color.setHex(0xf8cfad);
       this.hemiLight.groundColor.setHex(0x8c7058);
       this.hemiLight.intensity = 1.05;
@@ -1238,15 +1272,15 @@ export class SchoolGameEngine {
       this.fillLight.intensity = 0.55;
       this.playerLamp.intensity = 0;
     } else {
-      // Iconic after-school golden hour!
+      // Clear crisp after-school golden hour across expanded rooms & corridors!
       this.scene.background = new THREE.Color(0x8c6d74);
-      this.scene.fog = new THREE.FogExp2(0x8c6d74, 0.022);
+      this.scene.fog = new THREE.FogExp2(0x8c6d74, 0.012);
       this.hemiLight.color.setHex(0xf5c39c);
       this.hemiLight.groundColor.setHex(0x5b5066);
-      this.hemiLight.intensity = 0.94;
+      this.hemiLight.intensity = 0.96;
       this.keyLight.color.setHex(0xffc98e);
       this.keyLight.intensity = 1.85;
-      this.fillLight.intensity = 0.52;
+      this.fillLight.intensity = 0.55;
       this.playerLamp.intensity = 0;
       this.ceilingLights.forEach((m) => m.color.setHex(0xf4f0e4));
       this.lightShafts.forEach((s) => (s.visible = true));
@@ -1389,23 +1423,70 @@ export class SchoolGameEngine {
     }
   }
 
+  private syncDebugOverlay() {
+    const show = Boolean(this.snap.debugVisualize) && this.snap.screen !== 'title' && this.snap.screen !== 'lobby';
+    this.debugGroup.visible = show;
+    if (!show) return;
+
+    const envKey = `${this.snap.rules.mapId}:${(this.snap.sabotage?.lockedDoorIds ?? []).join(',')}`;
+    // Remove previous path lines cleanly while keeping static collider overlays cached per map
+    const pathsToRemove = this.debugGroup.children.filter((c) => c.userData.isPathLine);
+    pathsToRemove.forEach((c) => {
+      this.debugGroup.remove(c);
+      if ((c as THREE.Line).geometry) (c as THREE.Line).geometry.dispose();
+    });
+
+    if (this.debugEnvKey !== envKey) {
+      this.debugEnvKey = envKey;
+      this.clearGroup(this.debugGroup);
+      const map = MAPS[this.snap.rules.mapId];
+      // Red cylinder visualizing strict emergency button collider
+      const emR = map.emergencyRadius ?? DEFAULT_EMERGENCY_RADIUS;
+      const emGeo = new THREE.CylinderGeometry(emR, emR, 1.35, 18);
+      const emMat = new THREE.MeshBasicMaterial({
+        color: 0xff4b42,
+        transparent: true,
+        opacity: 0.34,
+        wireframe: false,
+        depthWrite: false,
+      });
+      const emCyl = new THREE.Mesh(emGeo, emMat);
+      emCyl.position.set(map.emergencyButton.x, 0.68, map.emergencyButton.z);
+      this.debugGroup.add(emCyl);
+
+      // Cyan wireframe outlines for all formal map colliders
+      const cyanMat = new THREE.LineBasicMaterial({ color: 0x3ce0ff });
+      const colliders = getMapAllColliders(map, this.snap.sabotage?.lockedDoorIds ?? []);
+      for (const b of colliders) {
+        const bw = Math.max(0.1, b.maxX - b.minX);
+        const bd = Math.max(0.1, b.maxZ - b.minZ);
+        const edges = new THREE.EdgesGeometry(new THREE.BoxGeometry(bw, 0.45, bd));
+        const wire = new THREE.LineSegments(edges, cyanMat);
+        wire.position.set((b.minX + b.maxX) / 2, 0.25, (b.minZ + b.maxZ) / 2);
+        this.debugGroup.add(wire);
+      }
+    }
+
+    // Yellow CPU BFS steering paths
+    if (this.snap.debugBotPaths) {
+      const pathMat = new THREE.LineBasicMaterial({ color: 0xf5ce52 });
+      for (const bp of this.snap.debugBotPaths) {
+        if (bp.points.length < 2) continue;
+        const pts = bp.points.map((pt) => new THREE.Vector3(pt.x, 0.35, pt.z));
+        const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), pathMat);
+        line.userData.isPathLine = true;
+        this.debugGroup.add(line);
+      }
+    }
+  }
+
   private getActiveColliders() {
     if (this.snap.screen === 'lobby' || this.snap.screen === 'title') {
       return { colliders: LOBBY_COLLIDERS, bounds: LOBBY_BOUNDS };
     }
     const map = MAPS[this.snap.rules.mapId];
-    const locked = new Set(this.snap.sabotage?.lockedDoorIds ?? []);
-    const doorAABBs: AABB[] = map.doors
-      .filter((d) => locked.has(d.id))
-      .map((d) => ({
-        minX: d.x - (d.axis === 'x' ? d.width / 2 : d.depth / 2),
-        maxX: d.x + (d.axis === 'x' ? d.width / 2 : d.depth / 2),
-        minZ: d.z - (d.axis === 'x' ? d.depth / 2 : d.width / 2),
-        maxZ: d.z + (d.axis === 'x' ? d.depth / 2 : d.width / 2),
-        solidCamera: true,
-      }));
     return {
-      colliders: [...map.walls, ...map.props, ...doorAABBs],
+      colliders: getMapAllColliders(map, this.snap.sabotage?.lockedDoorIds ?? []),
       bounds: map.bounds,
     };
   }
@@ -1470,7 +1551,7 @@ export class SchoolGameEngine {
         moving = true;
         ix /= Math.max(1, mag);
         iy /= Math.max(1, mag);
-        const speed = 5.4;
+        const speed = 5.6;
         const sinY = Math.sin(this.camYaw);
         const cosY = Math.cos(this.camYaw);
         // Move relative to camera horizontal angle
@@ -1523,6 +1604,7 @@ export class SchoolGameEngine {
         entry.rig.root.rotation.y = this.localPos.yaw;
       } else {
         entry.rig.root.position.lerp(_v3.set(p.x, 0, p.z), 1 - Math.exp(-10 * dt));
+        entry.rig.root.rotation.y = lerpAngle(entry.rig.root.rotation.y, p.yaw, 1 - Math.exp(-9 * dt));
       }
 
       // Natural periodic blinking animation!
@@ -1887,6 +1969,7 @@ export class SchoolGameEngine {
     this.clearGroup(this.worldGroup);
     this.clearGroup(this.dynamicGroup);
     this.clearGroup(this.particlesGroup);
+    this.clearGroup(this.debugGroup);
     this.textures.dispose();
     this.renderer.dispose();
   }

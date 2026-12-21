@@ -14,8 +14,19 @@ import {
   toPeerId,
   validateRules,
   defaultRules,
+  formatMMSS,
+  pickTasksForPlayer,
 } from './rules';
-import { MAPS } from './maps';
+import { ALL_TASKS_CATALOG, MAPS } from './maps';
+import {
+  DEFAULT_EMERGENCY_RADIUS,
+  createBotMotionState,
+  findShortestPath,
+  getEmergencyCollider,
+  getMapAllColliders,
+  stepBotSteering,
+  wrapAngleDelta,
+} from './ai';
 
 test('room codes are 6 chars excluding 0/O/1/I and prefix correctly', () => {
   for (let i = 0; i < 40; i++) {
@@ -181,4 +192,109 @@ test('AI testimony and voting respond to witness events', () => {
     rng: () => 0.1,
   });
   assert.equal(vote, 'p2');
+});
+
+test('all 35 unique tasks exist across the 3 maps and taskCount range is 3..10', () => {
+  assert.equal(MAPS.classroom.taskSpots.length, 12);
+  assert.equal(MAPS.special.taskSpots.length, 12);
+  assert.equal(MAPS.schoolyard.taskSpots.length, 11);
+  assert.equal(ALL_TASKS_CATALOG.length, 35);
+
+  const uniqueKinds = new Set(ALL_TASKS_CATALOG.map((t) => t.kind));
+  assert.equal(uniqueKinds.size, 35, 'All 35 TaskKinds must be unique');
+
+  // validateRules accepts 3..10 and rejects 2 or 11
+  const base = defaultRules();
+  assert.equal(validateRules({ ...base, taskCount: 2 }).valid, false);
+  assert.equal(validateRules({ ...base, taskCount: 3 }).valid, true);
+  assert.equal(validateRules({ ...base, taskCount: 10 }).valid, true);
+  assert.equal(validateRules({ ...base, taskCount: 11 }).valid, false);
+
+  // pickTasksForPlayer returns strictly unique tasks up to 10 on every map
+  for (const mapId of ['classroom', 'special', 'schoolyard'] as const) {
+    const picked = pickTasksForPlayer(mapId, 10);
+    assert.equal(picked.length, 10);
+    assert.equal(new Set(picked.map((t) => t.spotId)).size, 10);
+    assert.equal(new Set(picked.map((t) => t.kind)).size, 10);
+  }
+});
+
+test('emergency button collider clearance (+1.5m) holds for all waypoints and spawns', () => {
+  for (const map of Object.values(MAPS)) {
+    const r = map.emergencyRadius ?? DEFAULT_EMERGENCY_RADIUS;
+    const minClear = r + 1.5;
+    const em = map.emergencyButton;
+
+    // Spawn must stay clear of emergency button collider
+    const spawnDist = Math.hypot(map.spawnCenter.x - em.x, map.spawnCenter.z - em.z);
+    assert.ok(spawnDist >= minClear, `${map.id} spawn too close to emergency button: ${spawnDist.toFixed(2)}m`);
+
+    // Every waypoint must stay strictly +1.5m outside the emergency button collider and outside walls/props
+    for (const wp of map.waypoints) {
+      const wpDist = Math.hypot(wp.x - em.x, wp.z - em.z);
+      assert.ok(
+        wpDist >= minClear,
+        `${map.id}:${wp.id} too close to emergency button (${wpDist.toFixed(2)}m < ${minClear.toFixed(2)}m)`
+      );
+      for (const b of [...map.walls, ...map.props]) {
+        const inside = wp.x > b.minX && wp.x < b.maxX && wp.z > b.minZ && wp.z < b.maxZ;
+        assert.equal(inside, false, `${map.id}:${wp.id} must not sit inside collider`);
+      }
+    }
+
+    // Formal emergency collider pushes actor out cleanly
+    const emBox = getEmergencyCollider(map);
+    const pushed = moveWithCollisions(em.x, em.z, 0.42, [emBox], map.bounds);
+    assert.ok(
+      Math.hypot(pushed.x - em.x, pushed.z - em.z) >= r + 0.4,
+      `${map.id} emergency button must block actor center`
+    );
+  }
+});
+
+test('BFS shortest path connects distant rooms on all 3 maps and angle wrap works', () => {
+  for (const map of Object.values(MAPS)) {
+    const first = map.waypoints[0].id;
+    const last = map.waypoints[map.waypoints.length - 1].id;
+    const path = findShortestPath(map.waypoints, first, last);
+    assert.ok(path.length >= 2, `${map.id} BFS path must connect ${first} -> ${last}`);
+    assert.equal(path[0], first);
+    assert.equal(path[path.length - 1], last);
+  }
+
+  // Shortest angle wrap across ±PI boundary
+  const delta = wrapAngleDelta(Math.PI - 0.1, -Math.PI + 0.1);
+  assert.ok(Math.abs(delta - 0.2) < 0.01, `expected +0.2 wrap delta, got ${delta}`);
+
+  // formatMMSS
+  assert.equal(formatMMSS(180), '03:00');
+  assert.equal(formatMMSS(15), '00:15');
+  assert.equal(formatMMSS(5), '00:05');
+  assert.equal(formatMMSS(0), '00:00');
+
+  // Steering AI keeps bots outside the emergency button collider
+  const map = MAPS.schoolyard;
+  const colliders = getMapAllColliders(map);
+  const motion = createBotMotionState('bot_test', 1.0, 0.2);
+  let bx = 1.0;
+  let bz = 0.2;
+  let byaw = 0;
+  for (let i = 0; i < 6; i++) {
+    const res = stepBotSteering({
+      bot: { id: 'bot_test', x: bx, z: bz, yaw: byaw },
+      motion,
+      map,
+      colliders,
+      otherActors: [],
+      dt: 0.2,
+      rng: () => 0.25,
+    });
+    bx = res.x;
+    bz = res.z;
+    byaw = res.yaw;
+    assert.ok(
+      Math.hypot(bx - map.emergencyButton.x, bz - map.emergencyButton.z) >= (map.emergencyRadius ?? DEFAULT_EMERGENCY_RADIUS),
+      'Bot must never pass through emergency pedestal'
+    );
+  }
 });

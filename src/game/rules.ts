@@ -84,12 +84,19 @@ export function eliminationLabel(modeId: GameModeId): string {
   return modeId === 'night_class' ? '居残り' : '反省文100枚';
 }
 
+export function formatMMSS(totalSeconds: number): string {
+  const s = Math.max(0, Math.ceil(totalSeconds));
+  const mm = String(Math.floor(s / 60)).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
+}
+
 export function defaultRules(): LobbyRules {
   return {
     mapId: 'classroom',
     modeId: 'festival_realtime',
     maxPlayers: 6,
-    taskCount: 3,
+    taskCount: 4,
     roles: {
       saboteur: 1,
       prankster: 1,
@@ -134,8 +141,8 @@ export function validateRules(rules: LobbyRules): {
   if (studentCount < 1) {
     return { valid: false, error: '一般の生徒が少なくとも1人必要です。', studentCount, wolfCount, specialCount };
   }
-  if (rules.taskCount < 2 || rules.taskCount > 6) {
-    return { valid: false, error: 'タスク数は2〜6個にしてください。', studentCount, wolfCount, specialCount };
+  if (rules.taskCount < 3 || rules.taskCount > 10) {
+    return { valid: false, error: 'タスク数は3〜10個にしてください。', studentCount, wolfCount, specialCount };
   }
   return { valid: true, error: null, studentCount, wolfCount, specialCount };
 }
@@ -194,12 +201,9 @@ export function pickTasksForPlayer(mapId: MapId, count: number, rng: () => numbe
     const j = Math.floor(rng() * (i + 1));
     [spots[i], spots[j]] = [spots[j], spots[i]];
   }
-  const picked = spots.slice(0, Math.min(count, spots.length));
-  // If user requested more tasks than spots, cycle cleanly with unique suffix
-  while (picked.length < count) {
-    const src = spots[picked.length % spots.length];
-    picked.push({ ...src, id: `${src.id}_${picked.length}` });
-  }
+  // Every map now has 11–12 unique task spots, so counts 3–10 are strictly duplicate-free!
+  const targetCount = Math.max(1, Math.min(count, spots.length));
+  const picked = spots.slice(0, targetCount);
   return picked.map((s) => ({
     spotId: s.id,
     kind: s.kind,

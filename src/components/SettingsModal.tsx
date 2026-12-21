@@ -1,10 +1,17 @@
 import React, { useState } from 'react';
 import { Volume2, VolumeX, LogOut, X, ChevronDown, ChevronRight } from 'lucide-react';
-import { CpuDifficulty, ForcedRoleOption, GameSettings, SabotageType } from '../game/types';
+import { ALL_TASKS_CATALOG } from '../game/maps';
+import { AssignedTask, CpuDifficulty, ForcedRoleOption, GameSettings, SabotageType, TaskKind } from '../game/types';
 
 export interface DebugActions {
   onForceMeeting: () => void;
   onToggleDayNight: () => void;
+  onJumpBreakTo5s: () => void;
+  onCompleteOneMyTask: () => void;
+  myTasks?: AssignedTask[];
+  debugVisualize: boolean;
+  onToggleDebugVisualize: () => void;
+  onLaunchTaskPreview: (kind: TaskKind) => void;
   onTriggerSabotage: (type: SabotageType) => void;
   onPreviewResult: (winner: 'students' | 'wolves') => void;
   onTestDummyPhoto: () => void;
@@ -26,6 +33,7 @@ export const SettingsModal: React.FC<Props> = ({
   debugActions,
 }) => {
   const [debugOpen, setDebugOpen] = useState(false);
+  const [selectedTaskKind, setSelectedTaskKind] = useState<TaskKind>(ALL_TASKS_CATALOG[0].kind);
 
   return (
     <div
@@ -161,6 +169,81 @@ export const SettingsModal: React.FC<Props> = ({
                     >
                       昼 ↔ 夜を即切替
                     </button>
+                    <button
+                      type="button"
+                      data-testid="debug-break-5s"
+                      onClick={() => { debugActions.onJumpBreakTo5s(); onClose(); }}
+                      className="rounded bg-[#8a7033]/80 hover:bg-[#8a7033] px-2 py-1.5 text-[#f1efea] cursor-pointer"
+                    >
+                      休み時間残り5秒にする
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="debug-toggle-colliders"
+                      onClick={() => { debugActions.onToggleDebugVisualize(); onClose(); }}
+                      className={`rounded px-2 py-1.5 cursor-pointer ${
+                        debugActions.debugVisualize
+                          ? 'bg-[#3c8d9e] text-white font-bold'
+                          : 'bg-white/10 hover:bg-white/20 text-[#f1efea]'
+                      }`}
+                    >
+                      経路＆コライダー：{debugActions.debugVisualize ? 'ON' : 'OFF'}
+                    </button>
+                  </div>
+
+                  {/* Personal tasks quick inspection + instant complete 1 */}
+                  <div className="rounded bg-black/28 border border-white/12 p-2 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#f5ce52] font-bold">
+                        自分の個人タスク ({debugActions.myTasks?.filter((t) => t.completed).length ?? 0}/{debugActions.myTasks?.length ?? 0})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => debugActions.onCompleteOneMyTask()}
+                        className="rounded bg-[#477b67] hover:bg-[#57947d] px-2 py-0.5 text-[10.5px] cursor-pointer"
+                      >
+                        1個即完了
+                      </button>
+                    </div>
+                    {debugActions.myTasks && debugActions.myTasks.length > 0 && (
+                      <div className="max-h-20 overflow-y-auto space-y-0.5 text-[10.5px] school-scroll">
+                        {debugActions.myTasks.map((t) => (
+                          <div key={t.spotId} className={t.completed ? 'text-[#6ba38d] line-through' : 'text-[#f1efea]/80'}>
+                            ・{t.title}（{t.roomName}）
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* All 35 task mini-games test launcher */}
+                  <div className="rounded bg-black/28 border border-white/12 p-2 space-y-1.5">
+                    <div className="text-[#f5ce52] font-bold">タスク全35種テストランチャー</div>
+                    <div className="flex gap-1.5">
+                      <select
+                        data-testid="debug-task-select"
+                        value={selectedTaskKind}
+                        onChange={(e) => setSelectedTaskKind(e.target.value as TaskKind)}
+                        className="flex-1 min-w-0 rounded bg-[#1a2230] border border-white/20 px-1.5 py-1 text-[10.5px] text-[#f1efea]"
+                      >
+                        {ALL_TASKS_CATALOG.map((entry, idx) => (
+                          <option key={entry.kind} value={entry.kind}>
+                            {idx + 1}. [{entry.mapLabel}] {entry.title}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        data-testid="debug-launch-task"
+                        onClick={() => {
+                          debugActions.onLaunchTaskPreview(selectedTaskKind);
+                          onClose();
+                        }}
+                        className="shrink-0 rounded bg-[#f5ce52] text-[#1e252e] font-bold px-2.5 py-1 text-[10.5px] cursor-pointer"
+                      >
+                        起動
+                      </button>
+                    </div>
                   </div>
                   <div className="grid grid-cols-2 gap-1.5">
                     <button

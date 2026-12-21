@@ -27,23 +27,49 @@ export type CpuDifficulty = 'easy' | 'normal' | 'hard';
 export type ForcedRoleOption = 'random' | RoleId;
 
 export type TaskKind =
+  // 教室と廊下 (12)
   | 'blackboard_erase'
   | 'attendance_check'
   | 'print_sort'
   | 'window_lock'
   | 'locker_close'
   | 'desk_align'
+  | 'chalk_refill'
+  | 'vase_water'
+  | 'clock_sync'
+  | 'hallway_mop'
+  | 'poster_pin'
+  | 'broom_closet'
+  // 特別教室棟 (12)
   | 'book_sort'
   | 'barcode_scan'
+  | 'book_classify'
   | 'color_mix'
   | 'wire_connect'
+  | 'pencil_sharpen'
   | 'piano_memory'
+  | 'note_place'
+  | 'tuning_needle'
   | 'volume_mixer'
-  | 'chime_switch'
+  | 'script_order'
+  | 'cd_check'
+  // 校庭 (11)
   | 'line_draw'
   | 'ball_gather'
   | 'hurdle_align'
-  | 'sand_rake';
+  | 'sand_rake'
+  | 'leaf_sweep'
+  | 'flower_seed'
+  | 'mat_dust'
+  | 'vault_box'
+  | 'scoreboard_set'
+  | 'faucet_close'
+  | 'shed_dial';
+
+export interface DebugBotPath {
+  id: string;
+  points: Array<{ x: number; z: number }>;
+}
 
 export interface Vec3 {
   x: number;
@@ -120,6 +146,7 @@ export interface MapDefinition {
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
   spawnCenter: { x: number; z: number };
   emergencyButton: { x: number; z: number; roomName: string };
+  emergencyRadius?: number;
   rooms: RoomZone[];
   walls: AABB[];
   props: AABB[];
