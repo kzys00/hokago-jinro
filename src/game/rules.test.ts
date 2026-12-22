@@ -16,8 +16,21 @@ import {
   defaultRules,
   formatMMSS,
   pickTasksForPlayer,
+  BOT_NAMES,
+  STUDENT_PALETTE,
+  getDifficultyMultiplier,
+  getActiveTaskCoord,
 } from './rules';
-import { ALL_TASKS_CATALOG, MAPS } from './maps';
+import {
+  ALL_TASKS_CATALOG,
+  MAPS,
+  PART_B2_TASK_BLUEPRINTS,
+  PART_B3_TASK_BLUEPRINTS,
+  PART_B4_TASK_BLUEPRINTS,
+  TASK_CATEGORY_OPTIONS,
+  getCarryTasksForMap,
+  getMapCandidateTaskCount,
+} from './maps';
 import {
   DEFAULT_EMERGENCY_RADIUS,
   createBotMotionState,
@@ -194,29 +207,105 @@ test('AI testimony and voting respond to witness events', () => {
   assert.equal(vote, 'p2');
 });
 
-test('all 35 unique tasks exist across the 3 maps and taskCount range is 3..10', () => {
+test('all 110 unique tasks (35 regular + 12 carry + 63 B2/B3/B4 = 75 B-series) exist and support 4..20 players & 3..20 tasks', () => {
   assert.equal(MAPS.classroom.taskSpots.length, 12);
   assert.equal(MAPS.special.taskSpots.length, 12);
   assert.equal(MAPS.schoolyard.taskSpots.length, 11);
-  assert.equal(ALL_TASKS_CATALOG.length, 35);
+  assert.equal(PART_B2_TASK_BLUEPRINTS.length, 25);
+  assert.equal(PART_B3_TASK_BLUEPRINTS.length, 18);
+  assert.equal(PART_B4_TASK_BLUEPRINTS.length, 20);
+  assert.equal(
+    PART_B2_TASK_BLUEPRINTS.length + PART_B3_TASK_BLUEPRINTS.length + PART_B4_TASK_BLUEPRINTS.length,
+    63,
+    'Unique special tasks across B2+B3+B4 must equal 63 (plus 12 carry = 75)'
+  );
+  assert.equal(ALL_TASKS_CATALOG.length, 110);
 
   const uniqueKinds = new Set(ALL_TASKS_CATALOG.map((t) => t.kind));
-  assert.equal(uniqueKinds.size, 35, 'All 35 TaskKinds must be unique');
+  assert.equal(uniqueKinds.size, 110, 'All 110 TaskKinds must be unique');
 
-  // validateRules accepts 3..10 and rejects 2 or 11
+  // Verify every category filter contains tasks and covers all 110 entries
+  const coveredByCats = new Set<string>();
+  for (const cat of TASK_CATEGORY_OPTIONS) {
+    if (cat.id === 'all') continue;
+    const entries = ALL_TASKS_CATALOG.filter((e) => e.categoryId === cat.id);
+    assert.ok(entries.length >= 1, `Category ${cat.id} must have at least 1 task`);
+    entries.forEach((e) => coveredByCats.add(e.kind));
+  }
+  assert.equal(coveredByCats.size, 110, '8 category filters must cover all 110 tasks');
+
+  assert.ok(BOT_NAMES.length >= 20, 'Need at least 20 unique bot names');
+  assert.ok(STUDENT_PALETTE.length >= 20, 'Need at least 20 unique student colors');
+
+  // validateRules accepts 3..20 tasks and 4..20 players
   const base = defaultRules();
   assert.equal(validateRules({ ...base, taskCount: 2 }).valid, false);
   assert.equal(validateRules({ ...base, taskCount: 3 }).valid, true);
-  assert.equal(validateRules({ ...base, taskCount: 10 }).valid, true);
-  assert.equal(validateRules({ ...base, taskCount: 11 }).valid, false);
+  assert.equal(validateRules({ ...base, taskCount: 20 }).valid, true);
+  assert.equal(validateRules({ ...base, taskCount: 21 }).valid, false);
+  assert.equal(validateRules({ ...base, maxPlayers: 20 }).valid, true);
+  assert.equal(validateRules({ ...base, maxPlayers: 21 }).valid, false);
 
-  // pickTasksForPlayer returns strictly unique tasks up to 10 on every map
+  // Every map must provide >= 20 unique candidates and pickTasksForPlayer(mapId, 20) must return 20 unique tasks
   for (const mapId of ['classroom', 'special', 'schoolyard'] as const) {
-    const picked = pickTasksForPlayer(mapId, 10);
-    assert.equal(picked.length, 10);
-    assert.equal(new Set(picked.map((t) => t.spotId)).size, 10);
-    assert.equal(new Set(picked.map((t) => t.kind)).size, 10);
+    assert.ok(getMapCandidateTaskCount(mapId) >= 20, `${mapId} must have >= 20 unique task candidates`);
+    const picked20 = pickTasksForPlayer(mapId, 20);
+    assert.equal(picked20.length, 20, `${mapId} must assign 20 tasks with zero duplicates`);
+    assert.equal(new Set(picked20.map((t) => t.spotId)).size, 20);
+    assert.equal(new Set(picked20.map((t) => t.kind)).size, 20);
+
+    const picked = pickTasksForPlayer(mapId, 16);
+    assert.equal(picked.length, 16);
+    assert.equal(new Set(picked.map((t) => t.spotId)).size, 16);
+    assert.equal(new Set(picked.map((t) => t.kind)).size, 16);
+    const small = pickTasksForPlayer(mapId, 6);
+    assert.equal(small.length, 6);
+    const smallCarry = small.filter((t) => t.isCarry).length;
+    assert.ok(smallCarry >= 1, `${mapId} should guarantee at least 1 carry task, got ${smallCarry}`);
+    const carryCount = picked.filter((t) => t.isCarry).length;
+    assert.ok(carryCount >= 1 && carryCount <= 12, `${mapId} should assign valid carry tasks, got ${carryCount}`);
+
+    // Verify all 12 carry spots exist and sit inside bounds & outside solid walls
+    const map = MAPS[mapId];
+    const carrySpots = getCarryTasksForMap(mapId);
+    assert.equal(carrySpots.length, 12, `${mapId} must define all 12 carry tasks`);
+    for (const cs of carrySpots) {
+      const stages = [cs.pickup, cs.midway, cs.dropoff].filter(Boolean) as Array<{ x: number; z: number; roomName: string; label: string }>;
+      for (const st of stages) {
+        assert.ok(st.x > map.bounds.minX && st.x < map.bounds.maxX, `${mapId}:${cs.kind} X in bounds`);
+        assert.ok(st.z > map.bounds.minZ && st.z < map.bounds.maxZ, `${mapId}:${cs.kind} Z in bounds`);
+        for (const w of map.walls) {
+          const inside = st.x > w.minX && st.x < w.maxX && st.z > w.minZ && st.z < w.maxZ;
+          assert.equal(inside, false, `${mapId}:${cs.kind} stage (${st.x},${st.z}) must not sit inside wall`);
+        }
+      }
+    }
   }
+
+  // Difficulty multipliers scale cleanly
+  assert.ok(getDifficultyMultiplier('easy').tolerance > getDifficultyMultiplier('normal').tolerance);
+  assert.ok(getDifficultyMultiplier('normal').tolerance > getDifficultyMultiplier('hard').tolerance);
+
+  // getActiveTaskCoord switches across pickup -> midway -> dropoff
+  const exams = getCarryTasksForMap('classroom').find((c) => c.kind === 'carry_exams')!;
+  const assignedExam = {
+    spotId: exams.id,
+    kind: exams.kind,
+    title: exams.title,
+    roomName: exams.roomName,
+    x: exams.x,
+    z: exams.z,
+    completed: false,
+    isCarry: true,
+    carryVisualId: exams.carryVisualId,
+    carryStage: 'pickup' as const,
+    pickup: exams.pickup,
+    midway: exams.midway,
+    dropoff: exams.dropoff,
+  };
+  assert.equal(getActiveTaskCoord(assignedExam).x, exams.pickup!.x);
+  assert.equal(getActiveTaskCoord({ ...assignedExam, carryStage: 'midway' }).x, exams.midway!.x);
+  assert.equal(getActiveTaskCoord({ ...assignedExam, carryStage: 'dropoff' }).x, exams.dropoff!.x);
 });
 
 test('emergency button collider clearance (+1.5m) holds for all waypoints and spawns', () => {

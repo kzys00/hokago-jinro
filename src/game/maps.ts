@@ -1,4 +1,4 @@
-import { MapDefinition, MapId, AABB, TaskKind } from './types';
+import { MapDefinition, MapId, AABB, TaskKind, TaskSpot, CarryTaskKind, CarryVisualId, StageCoord, TaskDifficulty, SpecialTaskB2Kind, SpecialTaskB3Kind, SpecialTaskB4Kind } from './types';
 
 function makeRoomWalls(
   minX: number,
@@ -408,25 +408,548 @@ export const MAPS: Record<MapId, MapDefinition> = {
   schoolyard: SCHOOLYARD_MAP,
 };
 
+
+interface CarryTaskBlueprint {
+  kind: CarryTaskKind;
+  visualId: CarryVisualId;
+  title: string;
+  category: string;
+  difficulty: TaskDifficulty;
+  steps: number;
+  mapTags: MapId[];
+  coords: Record<MapId, { pickup: StageCoord; midway?: StageCoord; dropoff: StageCoord }>;
+}
+
+/**
+ * All 12 multi-step 3D Carry Tasks (受取 → 3D持ち歩き → 配達).
+ * Every coordinate is strictly placed in walkable floor space outside walls, props, and emergency buttons.
+ */
+export const CARRY_TASK_BLUEPRINTS: CarryTaskBlueprint[] = [
+  {
+    kind: 'carry_prints',
+    visualId: 'prints',
+    title: 'プリント束の配布',
+    category: '運搬・教室',
+    difficulty: 'easy',
+    steps: 2,
+    mapTags: ['classroom', 'special', 'schoolyard'],
+    coords: {
+      classroom: {
+        pickup: { x: -4.1, z: -12.2, roomName: '会議室', label: '印刷机（受取）' },
+        dropoff: { x: 25.5, z: -12.2, roomName: '2年B組', label: '教卓（配達）' },
+      },
+      special: {
+        pickup: { x: 0, z: -20.5, roomName: '外周廊下', label: '配布棚（受取）' },
+        dropoff: { x: -14, z: -8.4, roomName: '図書室', label: '受付机（配達）' },
+      },
+      schoolyard: {
+        pickup: { x: -4.8, z: -15.2, roomName: '桜並木', label: 'ベンチ（受取）' },
+        dropoff: { x: 4.8, z: -15.2, roomName: '桜並木', label: '連絡ボード（配達）' },
+      },
+    },
+  },
+  {
+    kind: 'carry_balls',
+    visualId: 'balls',
+    title: 'ボールカゴ運搬',
+    category: '運搬・体育',
+    difficulty: 'normal',
+    steps: 2,
+    mapTags: ['schoolyard', 'classroom', 'special'],
+    coords: {
+      classroom: {
+        pickup: { x: -29.8, z: -4.8, roomName: '1年A組', label: '用具角（受取）' },
+        dropoff: { x: 16.0, z: 1.4, roomName: '本館廊下', label: '東踊り場（配達）' },
+      },
+      special: {
+        pickup: { x: -24.5, z: 14, roomName: '外周廊下', label: '体育カゴ（受取）' },
+        dropoff: { x: 24.5, z: -14, roomName: '外周廊下', label: '中庭脇（配達）' },
+      },
+      schoolyard: {
+        pickup: { x: 14.5, z: 7.5, roomName: '体育倉庫前', label: '体育倉庫（受取）' },
+        dropoff: { x: -16.0, z: -5.0, roomName: 'バスケコート', label: 'コート中央（配達）' },
+      },
+    },
+  },
+  {
+    kind: 'carry_books',
+    visualId: 'books',
+    title: '図書返却箱の戻し',
+    category: '運搬・図書',
+    difficulty: 'normal',
+    steps: 2,
+    mapTags: ['special', 'classroom', 'schoolyard'],
+    coords: {
+      classroom: {
+        pickup: { x: 3.9, z: -12.2, roomName: '会議室', label: '返却台（受取）' },
+        dropoff: { x: -17.2, z: -4.8, roomName: '1年B組', label: '学級文庫（配達）' },
+      },
+      special: {
+        pickup: { x: -14.0, z: -15.6, roomName: '図書室', label: '返却箱（受取）' },
+        dropoff: { x: 14.0, z: -15.6, roomName: '図工室', label: '参考棚（配達）' },
+      },
+      schoolyard: {
+        pickup: { x: -15.0, z: -15.5, roomName: '桜並木', label: '青空文庫（受取）' },
+        dropoff: { x: 15.0, z: -15.5, roomName: '桜並木', label: 'ベンチ棚（配達）' },
+      },
+    },
+  },
+  {
+    kind: 'carry_instrument',
+    visualId: 'instrument',
+    title: '楽器ケース＆譜面台運搬',
+    category: '運搬・音楽',
+    difficulty: 'hard',
+    steps: 2,
+    mapTags: ['special', 'classroom', 'schoolyard'],
+    coords: {
+      classroom: {
+        pickup: { x: -25.5, z: -4.8, roomName: '1年A組', label: '吹奏楽棚（受取）' },
+        dropoff: { x: 29.4, z: -4.8, roomName: '2年B組', label: '練習場（配達）' },
+      },
+      special: {
+        pickup: { x: -14.0, z: 15.4, roomName: '音楽室', label: '楽器ロッカー（受取）' },
+        dropoff: { x: 14.0, z: 15.8, roomName: '放送室', label: '録音ブース（配達）' },
+      },
+      schoolyard: {
+        pickup: { x: -12.0, z: 12.2, roomName: 'トラック', label: 'テント（受取）' },
+        dropoff: { x: 12.0, z: 12.8, roomName: 'トラック', label: '指揮台前（配達）' },
+      },
+    },
+  },
+  {
+    kind: 'carry_reagents',
+    visualId: 'reagents',
+    title: '試薬ビーカーケース運搬',
+    category: '運搬・理科',
+    difficulty: 'hard',
+    steps: 2,
+    mapTags: ['special', 'classroom', 'schoolyard'],
+    coords: {
+      classroom: {
+        pickup: { x: 12.5, z: -4.8, roomName: '2年A組', label: '実験机（受取）' },
+        dropoff: { x: -12.5, z: -12.2, roomName: '1年B組', label: '準備棚（配達）' },
+      },
+      special: {
+        pickup: { x: 14.0, z: -8.6, roomName: '図工室', label: '薬品棚（受取）' },
+        dropoff: { x: -8.8, z: -12.0, roomName: '図書室', label: '資料室（配達）' },
+      },
+      schoolyard: {
+        pickup: { x: 16.5, z: -10.2, roomName: '砂場・遊具', label: '観察机（受取）' },
+        dropoff: { x: -11.5, z: -1.0, roomName: 'バスケコート', label: '測定点（配達）' },
+      },
+    },
+  },
+  {
+    kind: 'carry_tray',
+    visualId: 'tray',
+    title: '食堂・給食トレー配膳',
+    category: '運搬・生活',
+    difficulty: 'normal',
+    steps: 2,
+    mapTags: ['classroom', 'special', 'schoolyard'],
+    coords: {
+      classroom: {
+        pickup: { x: -28.2, z: 1.4, roomName: '本館廊下', label: '配膳ワゴン（受取）' },
+        dropoff: { x: 3.6, z: -4.8, roomName: '会議室', label: '会議テーブル（配達）' },
+      },
+      special: {
+        pickup: { x: 0, z: 20.5, roomName: '外周廊下', label: '配膳口（受取）' },
+        dropoff: { x: 0, z: -12.0, roomName: '外周廊下', label: 'ラウンジ（配達）' },
+      },
+      schoolyard: {
+        pickup: { x: 17.0, z: 12.6, roomName: '体育倉庫前', label: '炊き出し台（受取）' },
+        dropoff: { x: -4.8, z: -15.2, roomName: '桜並木', label: '休憩席（配達）' },
+      },
+    },
+  },
+  {
+    kind: 'carry_artset',
+    visualId: 'artset',
+    title: '絵の具・石膏セット運搬',
+    category: '運搬・美術',
+    difficulty: 'normal',
+    steps: 2,
+    mapTags: ['special', 'classroom', 'schoolyard'],
+    coords: {
+      classroom: {
+        pickup: { x: 21.0, z: -12.2, roomName: '2年B組', label: '画材棚（受取）' },
+        dropoff: { x: -3.6, z: -4.8, roomName: '会議室', label: '展示台（配達）' },
+      },
+      special: {
+        pickup: { x: 18.2, z: -15.4, roomName: '図工室', label: 'アトリエ（受取）' },
+        dropoff: { x: -24.5, z: 0, roomName: '外周廊下', label: '展示壁（配達）' },
+      },
+      schoolyard: {
+        pickup: { x: 12.0, z: -12.6, roomName: '砂場・遊具', label: 'スケッチ席（受取）' },
+        dropoff: { x: -22.2, z: -5.0, roomName: 'バスケコート', label: '掲示スタンド（配達）' },
+      },
+    },
+  },
+  {
+    kind: 'carry_micreel',
+    visualId: 'micreel',
+    title: 'マイク＆コードリール運搬',
+    category: '運搬・放送',
+    difficulty: 'normal',
+    steps: 2,
+    mapTags: ['special', 'classroom', 'schoolyard'],
+    coords: {
+      classroom: {
+        pickup: { x: 8.2, z: -4.8, roomName: '2年A組', label: '放送卓（受取）' },
+        dropoff: { x: 0, z: 1.8, roomName: '本館廊下', label: '集会マイク（配達）' },
+      },
+      special: {
+        pickup: { x: 10.6, z: 15.8, roomName: '放送室', label: '機材棚（受取）' },
+        dropoff: { x: -18.6, z: 8.6, roomName: '音楽室', label: 'ステージ脇（配達）' },
+      },
+      schoolyard: {
+        pickup: { x: 17.6, z: 7.5, roomName: '体育倉庫前', label: '倉庫脇（受取）' },
+        dropoff: { x: 0, z: 13.5, roomName: 'トラック', label: '朝礼台（配達）' },
+      },
+    },
+  },
+  {
+    kind: 'carry_firstaid',
+    visualId: 'firstaid',
+    title: '保健室救急箱の急送',
+    category: '運搬・保健',
+    difficulty: 'easy',
+    steps: 2,
+    mapTags: ['classroom', 'special', 'schoolyard'],
+    coords: {
+      classroom: {
+        pickup: { x: -12.5, z: -4.8, roomName: '1年B組', label: '救急棚（受取）' },
+        dropoff: { x: 28.0, z: 1.4, roomName: '本館廊下', label: '東待機席（配達）' },
+      },
+      special: {
+        pickup: { x: -8.6, z: 8.6, roomName: '音楽室', label: '保健箱（受取）' },
+        dropoff: { x: 24.5, z: 0, roomName: '外周廊下', label: '救護席（配達）' },
+      },
+      schoolyard: {
+        pickup: { x: 4.8, z: -15.2, roomName: '桜並木', label: '救護テント（受取）' },
+        dropoff: { x: -16.0, z: -1.2, roomName: 'バスケコート', label: 'ベンチ（配達）' },
+      },
+    },
+  },
+  {
+    kind: 'carry_mop',
+    visualId: 'mop',
+    title: '掃除バケツ＆モップ運搬',
+    category: '運搬・清掃',
+    difficulty: 'normal',
+    steps: 2,
+    mapTags: ['classroom', 'special', 'schoolyard'],
+    coords: {
+      classroom: {
+        pickup: { x: -17.2, z: -4.6, roomName: '1年B組', label: '掃除用具入れ（受取）' },
+        dropoff: { x: 9.0, z: 1.8, roomName: '本館廊下', label: '汚れ地点（配達）' },
+      },
+      special: {
+        pickup: { x: -24.5, z: -12, roomName: '外周廊下', label: '水場（受取）' },
+        dropoff: { x: 14.0, z: 0, roomName: '外周廊下', label: '連絡通路（配達）' },
+      },
+      schoolyard: {
+        pickup: { x: 17.0, z: 12.6, roomName: '体育倉庫前', label: '外水道（受取）' },
+        dropoff: { x: -9.5, z: 12.8, roomName: 'トラック', label: 'マット脇（配達）' },
+      },
+    },
+  },
+  {
+    kind: 'carry_flyers',
+    visualId: 'flyers',
+    title: '配布チラシ箱の設置',
+    category: '運搬・広報',
+    difficulty: 'easy',
+    steps: 2,
+    mapTags: ['classroom', 'special', 'schoolyard'],
+    coords: {
+      classroom: {
+        pickup: { x: 12.5, z: -12.2, roomName: '2年A組', label: '印刷箱（受取）' },
+        dropoff: { x: -22.5, z: 2.0, roomName: '本館廊下', label: '昇降口ラック（配達）' },
+      },
+      special: {
+        pickup: { x: 8.8, z: 8.6, roomName: '放送室', label: '広報棚（受取）' },
+        dropoff: { x: 0, z: -20.5, roomName: '外周廊下', label: '掲示ラック（配達）' },
+      },
+      schoolyard: {
+        pickup: { x: 13.8, z: 5.2, roomName: '体育倉庫前', label: '配布箱（受取）' },
+        dropoff: { x: 0, z: -13.0, roomName: '桜並木', label: '正門ラック（配達）' },
+      },
+    },
+  },
+  {
+    kind: 'carry_exams',
+    visualId: 'exams',
+    title: 'テスト答案用紙の2教室回収',
+    category: '運搬・重要',
+    difficulty: 'hard',
+    steps: 3,
+    mapTags: ['classroom', 'special', 'schoolyard'],
+    coords: {
+      classroom: {
+        pickup: { x: -21.0, z: -12.2, roomName: '1年A組', label: '教室A（回収1）' },
+        midway: { x: 17.0, z: -4.8, roomName: '2年A組', label: '教室B（回収2）' },
+        dropoff: { x: -3.6, z: -12.0, roomName: '会議室', label: '職員金庫（納品）' },
+      },
+      special: {
+        pickup: { x: -19.0, z: -16.2, roomName: '図書室', label: '自習席A（回収1）' },
+        midway: { x: 9.2, z: -15.4, roomName: '図工室', label: '提出台B（回収2）' },
+        dropoff: { x: 19.0, z: 8.6, roomName: '放送室', label: '保管金庫（納品）' },
+      },
+      schoolyard: {
+        pickup: { x: -21.5, z: -9.5, roomName: 'バスケコート', label: '記録席A（回収1）' },
+        midway: { x: 22.0, z: -10.5, roomName: '砂場・遊具', label: '記録席B（回収2）' },
+        dropoff: { x: 17.6, z: 7.5, roomName: '体育倉庫前', label: '管理金庫（納品）' },
+      },
+    },
+  },
+];
+
+export function getCarryTasksForMap(mapId: MapId): TaskSpot[] {
+  return CARRY_TASK_BLUEPRINTS.map((bp) => {
+    const c = bp.coords[mapId];
+    return {
+      id: `carry_${mapId}_${bp.kind}`,
+      roomId: 'carry',
+      roomName: c.pickup.roomName,
+      kind: bp.kind,
+      title: bp.title,
+      x: c.pickup.x,
+      z: c.pickup.z,
+      category: bp.category,
+      mapTags: bp.mapTags,
+      difficulty: bp.difficulty,
+      isCarry: true,
+      carryVisualId: bp.visualId,
+      steps: bp.steps,
+      pickup: c.pickup,
+      midway: c.midway,
+      dropoff: c.dropoff,
+    };
+  });
+}
+
+export interface PartB2TaskBlueprint {
+  kind: SpecialTaskB2Kind;
+  title: string;
+  wing: 'classroom' | 'special';
+  mapId: MapId;
+  roomName: string;
+  difficulty: TaskDifficulty;
+  timeBudgetSec: number;
+  engines: string;
+}
+
+export const PART_B2_TASK_BLUEPRINTS: PartB2TaskBlueprint[] = [
+  // A. 本館・教室棟系 (10種)
+  { kind: 'cls_chalkboard', title: '多段階黒板消し', wing: 'classroom', mapId: 'classroom', roomName: '1年A組', difficulty: 'normal', timeBudgetSec: 22, engines: 'ScrubErase+DragSnap' },
+  { kind: 'cls_attendance', title: '名簿＆時間割の誤記3箇所訂正', wing: 'classroom', mapId: 'classroom', roomName: '会議室', difficulty: 'normal', timeBudgetSec: 24, engines: 'RuleSort+CodeDecode' },
+  { kind: 'cls_grading', title: 'テスト採点・丸付け集計', wing: 'classroom', mapId: 'classroom', roomName: '2年A組', difficulty: 'normal', timeBudgetSec: 25, engines: 'RuleSort' },
+  { kind: 'cls_windows', title: '4連窓クレセント錠＆カーテン留め', wing: 'classroom', mapId: 'classroom', roomName: '1年B組', difficulty: 'normal', timeBudgetSec: 20, engines: 'DragSnap+PrecisionDial' },
+  { kind: 'cls_locker', title: '掃除ロッカー用具パズル収納', wing: 'classroom', mapId: 'classroom', roomName: '本館廊下', difficulty: 'normal', timeBudgetSec: 24, engines: 'DragSnap' },
+  { kind: 'cls_desks', title: '斜め机の列整列（レーザー基準線）', wing: 'classroom', mapId: 'classroom', roomName: '2年B組', difficulty: 'normal', timeBudgetSec: 23, engines: 'PrecisionDial+DragSnap' },
+  { kind: 'cls_clock', title: '時計の電池交換＆時刻合わせ', wing: 'classroom', mapId: 'classroom', roomName: '1年A組', difficulty: 'hard', timeBudgetSec: 26, engines: 'DragSnap+PrecisionDial' },
+  { kind: 'cls_collate', title: 'プリントの丁合＆ホチキス留め', wing: 'classroom', mapId: 'classroom', roomName: '会議室', difficulty: 'normal', timeBudgetSec: 24, engines: 'OrderPuzzle+HeatBrake' },
+  { kind: 'cls_vent', title: '換気扇フィルター掃除', wing: 'classroom', mapId: 'classroom', roomName: '2年A組', difficulty: 'hard', timeBudgetSec: 28, engines: 'DragSnap+ScrubErase' },
+  { kind: 'cls_lostfound', title: '落とし物箱のラベル照合仕分け', wing: 'classroom', mapId: 'classroom', roomName: '本館廊下', difficulty: 'normal', timeBudgetSec: 22, engines: 'RuleSort' },
+  // B. 特別教室棟・回廊系 (15種)
+  { kind: 'lib_ddc', title: '十進分類法ベース背表紙整列', wing: 'special', mapId: 'special', roomName: '図書室', difficulty: 'hard', timeBudgetSec: 26, engines: 'OrderPuzzle' },
+  { kind: 'lib_scanner', title: '貸出機ロール紙交換＆スキャン', wing: 'special', mapId: 'special', roomName: '図書室', difficulty: 'normal', timeBudgetSec: 24, engines: 'DragSnap+TiltPhysics' },
+  { kind: 'lib_repair', title: '破れた本の補修テープ貼り', wing: 'special', mapId: 'special', roomName: '図書室', difficulty: 'normal', timeBudgetSec: 22, engines: 'ScrubErase+DragSnap' },
+  { kind: 'art_mix', title: '3色混色＋明度再現', wing: 'special', mapId: 'special', roomName: '図工室', difficulty: 'hard', timeBudgetSec: 26, engines: 'PrecisionDial' },
+  { kind: 'art_frame', title: '額縁の水平吊り直し', wing: 'special', mapId: 'special', roomName: '図工室', difficulty: 'normal', timeBudgetSec: 20, engines: 'BalanceHold+PrecisionDial' },
+  { kind: 'art_sketch', title: '木炭デッサン枠取り＆輪郭トレース', wing: 'special', mapId: 'special', roomName: '図工室', difficulty: 'hard', timeBudgetSec: 28, engines: 'ScrubErase+DragSnap' },
+  { kind: 'mus_piano', title: '3ラウンド記憶鍵盤', wing: 'special', mapId: 'special', roomName: '音楽室', difficulty: 'hard', timeBudgetSec: 26, engines: 'SequenceMemory' },
+  { kind: 'mus_score', title: '和音/五線譜の欠損音符配置', wing: 'special', mapId: 'special', roomName: '音楽室', difficulty: 'normal', timeBudgetSec: 24, engines: 'DragSnap' },
+  { kind: 'mus_tuner', title: 'メトロノーム＆チューナー2軸同期', wing: 'special', mapId: 'special', roomName: '音楽室', difficulty: 'hard', timeBudgetSec: 27, engines: 'WaveSync+BalanceHold' },
+  { kind: 'bc_mixer', title: '4ch音響ミキサー波形同期', wing: 'special', mapId: 'special', roomName: '放送室', difficulty: 'hard', timeBudgetSec: 28, engines: 'WaveSync' },
+  { kind: 'bc_script', title: '放送原稿の誤字修正＆順序並べ', wing: 'special', mapId: 'special', roomName: '放送室', difficulty: 'normal', timeBudgetSec: 25, engines: 'OrderPuzzle+RuleSort' },
+  { kind: 'bc_cd', title: 'CD/テープリールセット＆チャイムテスト', wing: 'special', mapId: 'special', roomName: '放送室', difficulty: 'normal', timeBudgetSec: 23, engines: 'DragSnap+BalanceHold' },
+  { kind: 'sci_microscope', title: '顕微鏡フォーカス2軸合わせ', wing: 'special', mapId: 'special', roomName: '理科室', difficulty: 'hard', timeBudgetSec: 26, engines: 'PrecisionDial' },
+  { kind: 'sci_balance', title: '天秤分銅釣り合い', wing: 'special', mapId: 'special', roomName: '理科室', difficulty: 'normal', timeBudgetSec: 24, engines: 'TiltPhysics' },
+  { kind: 'sci_label', title: '試薬ラベル照合＆試験管ラック収納', wing: 'special', mapId: 'special', roomName: '理科室', difficulty: 'normal', timeBudgetSec: 24, engines: 'RuleSort+CodeDecode' },
+];
+
+export interface PartB3TaskBlueprint {
+  kind: SpecialTaskB3Kind;
+  title: string;
+  wing: 'yard' | 'common';
+  mapId: MapId;
+  roomName: string;
+  difficulty: TaskDifficulty;
+  timeBudgetSec: number;
+  engines: string;
+}
+
+export const PART_B3_TASK_BLUEPRINTS: PartB3TaskBlueprint[] = [
+  // C. 校庭・グラウンド系 (10種)
+  { kind: 'yd_line', title: '長距離ラインカー白線引き', wing: 'yard', mapId: 'schoolyard', roomName: 'トラック', difficulty: 'hard', timeBudgetSec: 26, engines: 'ScrubErase+TiltPhysics' },
+  { kind: 'yd_net', title: 'ゴールネット破れ修復', wing: 'yard', mapId: 'schoolyard', roomName: 'トラック', difficulty: 'normal', timeBudgetSec: 24, engines: 'CircuitWire' },
+  { kind: 'yd_vault', title: '跳び箱の段数積上げ＆マット敷き', wing: 'yard', mapId: 'schoolyard', roomName: '体育倉庫前', difficulty: 'normal', timeBudgetSec: 23, engines: 'DragSnap' },
+  { kind: 'yd_hurdle', title: 'ハードル間隔メジャー調整', wing: 'yard', mapId: 'schoolyard', roomName: 'トラック', difficulty: 'normal', timeBudgetSec: 25, engines: 'PrecisionDial+DragSnap' },
+  { kind: 'yd_scoreboard', title: 'スコアボード＆タイマー配線設定', wing: 'yard', mapId: 'schoolyard', roomName: 'バスケコート', difficulty: 'hard', timeBudgetSec: 26, engines: 'CircuitWire+CodeDecode' },
+  { kind: 'yd_sand', title: '砂場トンボ均し（起伏ヒートマップ）', wing: 'yard', mapId: 'schoolyard', roomName: '砂場・遊具', difficulty: 'normal', timeBudgetSec: 24, engines: 'ScrubErase' },
+  { kind: 'yd_leaves', title: '落ち葉掃き＆ゴミ分別回収', wing: 'yard', mapId: 'schoolyard', roomName: '桜並木', difficulty: 'normal', timeBudgetSec: 25, engines: 'RuleSort+ScrubErase' },
+  { kind: 'yd_flower', title: '花壇の耕作・種まき・精密水やり', wing: 'yard', mapId: 'schoolyard', roomName: '桜並木', difficulty: 'normal', timeBudgetSec: 26, engines: 'BalanceHold+DragSnap' },
+  { kind: 'yd_faucet', title: '外水道のパッキン締め＋ホース巻き取り', wing: 'yard', mapId: 'schoolyard', roomName: '体育倉庫前', difficulty: 'normal', timeBudgetSec: 24, engines: 'PrecisionDial+HeatBrake' },
+  { kind: 'yd_shedlock', title: '体育倉庫の3桁＋パターン錠解除', wing: 'yard', mapId: 'schoolyard', roomName: '体育倉庫前', difficulty: 'hard', timeBudgetSec: 27, engines: 'CodeDecode' },
+  // D. 「ロ」の字・購買・生徒会系 (8種)
+  { kind: 'cm_register', title: '購買レジの釣り銭計算＆打ち込み', wing: 'common', mapId: 'classroom', roomName: '購買', difficulty: 'hard', timeBudgetSec: 28, engines: 'CodeDecode+DragSnap' },
+  { kind: 'cm_vending', title: '自販機の補充＆温度設定', wing: 'common', mapId: 'classroom', roomName: '本館廊下', difficulty: 'normal', timeBudgetSec: 24, engines: 'RuleSort+PrecisionDial' },
+  { kind: 'cm_budget', title: '生徒会予算表のエラー行特定', wing: 'common', mapId: 'classroom', roomName: '会議室', difficulty: 'hard', timeBudgetSec: 27, engines: 'RuleSort+CodeDecode' },
+  { kind: 'cm_poster', title: 'ポスター四隅水平画鋲留め＆張り替え', wing: 'common', mapId: 'classroom', roomName: '本館廊下', difficulty: 'normal', timeBudgetSec: 22, engines: 'DragSnap+BalanceHold' },
+  { kind: 'cm_shoes', title: '下駄箱の番号札整理', wing: 'common', mapId: 'classroom', roomName: '昇降口', difficulty: 'normal', timeBudgetSec: 23, engines: 'OrderPuzzle+DragSnap' },
+  { kind: 'cm_board', title: '掲示板のイベント日程順パズル', wing: 'common', mapId: 'classroom', roomName: '本館廊下', difficulty: 'normal', timeBudgetSec: 23, engines: 'OrderPuzzle' },
+  { kind: 'cm_umbrella', title: '傘立て整理（色・長さ分類）', wing: 'common', mapId: 'classroom', roomName: '昇降口', difficulty: 'normal', timeBudgetSec: 22, engines: 'RuleSort+DragSnap' },
+  { kind: 'cm_stamp', title: '連絡帳・印鑑スタンプ押し', wing: 'common', mapId: 'classroom', roomName: '会議室', difficulty: 'normal', timeBudgetSec: 20, engines: 'BalanceHold+DragSnap' },
+];
+
+export type PartB4Wing = 'gym' | 'roof' | 'univ';
+
+export interface PartB4TaskBlueprint {
+  kind: SpecialTaskB4Kind;
+  title: string;
+  wing: PartB4Wing;
+  mapId: MapId;
+  roomName: string;
+  difficulty: TaskDifficulty;
+  timeBudgetSec: number;
+  engines: string;
+}
+
+export const PART_B4_TASK_BLUEPRINTS: PartB4TaskBlueprint[] = [
+  // E. 体育館・武道場・プール棟系 (8種)
+  { kind: 'gym_light', title: 'ステージ照明パネル角度＆色合わせ', wing: 'gym', mapId: 'schoolyard', roomName: '体育館ステージ', difficulty: 'hard', timeBudgetSec: 26, engines: 'PrecisionDial+DragSnap' },
+  { kind: 'gym_cable', title: 'マイクケーブルの8の字巻き収納', wing: 'gym', mapId: 'schoolyard', roomName: '体育館ステージ', difficulty: 'normal', timeBudgetSec: 24, engines: 'ScrubErase+TiltPhysics' },
+  { kind: 'gym_hoop', title: 'バスケットリング高さ＆空気圧調整', wing: 'gym', mapId: 'schoolyard', roomName: '体育館アリーナ', difficulty: 'normal', timeBudgetSec: 25, engines: 'PrecisionDial+HeatBrake' },
+  { kind: 'gym_tatami', title: '武道場・畳の向き揃え', wing: 'gym', mapId: 'schoolyard', roomName: '武道場', difficulty: 'normal', timeBudgetSec: 23, engines: 'DragSnap' },
+  { kind: 'gym_armor', title: '防具棚のセット収納', wing: 'gym', mapId: 'schoolyard', roomName: '武道場', difficulty: 'normal', timeBudgetSec: 23, engines: 'RuleSort+DragSnap' },
+  { kind: 'gym_pool_ph', title: 'プールの塩素・pH比色調整', wing: 'gym', mapId: 'schoolyard', roomName: 'プール棟', difficulty: 'hard', timeBudgetSec: 26, engines: 'PrecisionDial+BalanceHold' },
+  { kind: 'gym_rope', title: 'コースロープの張り直し', wing: 'gym', mapId: 'schoolyard', roomName: 'プール棟', difficulty: 'normal', timeBudgetSec: 24, engines: 'HeatBrake+BalanceHold' },
+  { kind: 'gym_lockerkey', title: '更衣室ロッカー鍵のマスター照合', wing: 'gym', mapId: 'schoolyard', roomName: '更衣室', difficulty: 'normal', timeBudgetSec: 24, engines: 'CodeDecode+RuleSort' },
+  // F. 屋上＆最上階系 (6種)
+  { kind: 'rf_valve', title: '給水タンク圧力バルブ順次調整', wing: 'roof', mapId: 'classroom', roomName: '屋上タンク', difficulty: 'hard', timeBudgetSec: 26, engines: 'OrderPuzzle+PrecisionDial' },
+  { kind: 'rf_telescope', title: '天体望遠鏡の座標追尾ロック', wing: 'roof', mapId: 'special', roomName: '屋上天文台', difficulty: 'hard', timeBudgetSec: 28, engines: 'WaveSync+BalanceHold' },
+  { kind: 'rf_timer', title: '屋上プランター自動散水タイマー配線', wing: 'roof', mapId: 'schoolyard', roomName: '屋上緑化', difficulty: 'normal', timeBudgetSec: 25, engines: 'CircuitWire+PrecisionDial' },
+  { kind: 'rf_sign', title: '強風で飛んだフェンス警告札の再固定', wing: 'roof', mapId: 'schoolyard', roomName: '屋上フェンス', difficulty: 'normal', timeBudgetSec: 23, engines: 'DragSnap+HeatBrake' },
+  { kind: 'rf_projector', title: '視聴覚プロジェクター台形＆ピント補正', wing: 'roof', mapId: 'special', roomName: '視聴覚室', difficulty: 'normal', timeBudgetSec: 24, engines: 'PrecisionDial+DragSnap' },
+  { kind: 'rf_darkroom', title: '暗室・現像タイマー＆印画紙引き上げ', wing: 'roof', mapId: 'special', roomName: '暗室', difficulty: 'hard', timeBudgetSec: 26, engines: 'BalanceHold' },
+  // G. 大学風・別館＆食堂アトリウム系 (6種)
+  { kind: 'un_ticket', title: '食券機の釣り銭＆メニューボタン配列修正', wing: 'univ', mapId: 'classroom', roomName: '食堂', difficulty: 'normal', timeBudgetSec: 25, engines: 'OrderPuzzle+DragSnap' },
+  { kind: 'un_counter', title: '配膳カウンターの温度管理＆皿仕分け', wing: 'univ', mapId: 'classroom', roomName: '食堂', difficulty: 'normal', timeBudgetSec: 24, engines: 'RuleSort+PrecisionDial' },
+  { kind: 'un_feedback', title: '講堂マイクハウリング周波数カット', wing: 'univ', mapId: 'special', roomName: '大講堂', difficulty: 'hard', timeBudgetSec: 27, engines: 'WaveSync' },
+  { kind: 'un_clockgear', title: 'アトリウム大時計の歯車噛み合わせ', wing: 'univ', mapId: 'classroom', roomName: 'アトリウム', difficulty: 'hard', timeBudgetSec: 28, engines: 'DragSnap' },
+  { kind: 'un_seminar', title: 'ゼミ予約表のダブルブッキング解消', wing: 'univ', mapId: 'special', roomName: 'ゼミ室', difficulty: 'hard', timeBudgetSec: 26, engines: 'RuleSort+OrderPuzzle' },
+  { kind: 'un_coffee', title: 'コーヒー/給茶機の抽出圧・温度キャリブレーション', wing: 'univ', mapId: 'classroom', roomName: 'カフェコーナー', difficulty: 'normal', timeBudgetSec: 25, engines: 'BalanceHold+PrecisionDial' },
+];
+
+export type TaskCategoryId =
+  | 'all'
+  | 'carry'
+  | 'classroom'
+  | 'special'
+  | 'yard'
+  | 'common'
+  | 'gym'
+  | 'roof'
+  | 'univ';
+
+export const TASK_CATEGORY_OPTIONS: Array<{ id: TaskCategoryId; label: string }> = [
+  { id: 'all', label: '全カテゴリ' },
+  { id: 'carry', label: '運搬' },
+  { id: 'classroom', label: '教室' },
+  { id: 'special', label: '特別室' },
+  { id: 'yard', label: '校庭' },
+  { id: 'common', label: '購買生徒会' },
+  { id: 'gym', label: '体育館' },
+  { id: 'roof', label: '屋上' },
+  { id: 'univ', label: '大学食堂' },
+];
+
 export interface TaskCatalogEntry {
   kind: TaskKind;
   title: string;
   mapId: MapId;
   mapLabel: string;
   roomName: string;
+  categoryId: Exclude<TaskCategoryId, 'all'>;
+  isCarry?: boolean;
+  isB2?: boolean;
+  isB3?: boolean;
+  isB4?: boolean;
+  difficulty?: TaskDifficulty;
+  timeBudgetSec?: number;
 }
 
-/** Complete catalog of all 35 unique school tasks across all 3 maps (used by Debug Launcher too). */
-export const ALL_TASKS_CATALOG: TaskCatalogEntry[] = (['classroom', 'special', 'schoolyard'] as MapId[]).flatMap(
-  (mapId) =>
+/** Complete catalog of all 35 regular + 12 carry + 25 B2 + 18 B3 + 20 B4 tasks (110 total; 75 B-series). */
+export const ALL_TASKS_CATALOG: TaskCatalogEntry[] = [
+  ...(['classroom', 'special', 'schoolyard'] as MapId[]).flatMap((mapId) =>
     MAPS[mapId].taskSpots.map((spot) => ({
       kind: spot.kind,
       title: spot.title,
       mapId,
       mapLabel: MAPS[mapId].shortName,
       roomName: spot.roomName,
+      categoryId: (mapId === 'schoolyard' ? 'yard' : mapId) as Exclude<TaskCategoryId, 'all'>,
+      isCarry: false,
+      difficulty: spot.difficulty ?? 'normal',
     }))
-);
+  ),
+  ...CARRY_TASK_BLUEPRINTS.map((bp) => ({
+    kind: bp.kind,
+    title: bp.title,
+    mapId: bp.mapTags[0],
+    mapLabel: '運搬',
+    roomName: `${bp.coords[bp.mapTags[0]].pickup.roomName}→${bp.coords[bp.mapTags[0]].dropoff.roomName}`,
+    categoryId: 'carry' as const,
+    isCarry: true,
+    difficulty: bp.difficulty,
+  })),
+  ...PART_B2_TASK_BLUEPRINTS.map((bp) => ({
+    kind: bp.kind,
+    title: bp.title,
+    mapId: bp.mapId,
+    mapLabel: bp.wing === 'classroom' ? '教室B2' : '特別B2',
+    roomName: bp.roomName,
+    categoryId: bp.wing as Exclude<TaskCategoryId, 'all'>,
+    isCarry: false,
+    isB2: true,
+    difficulty: bp.difficulty,
+    timeBudgetSec: bp.timeBudgetSec,
+  })),
+  ...PART_B3_TASK_BLUEPRINTS.map((bp) => ({
+    kind: bp.kind,
+    title: bp.title,
+    mapId: bp.mapId,
+    mapLabel: bp.wing === 'yard' ? '校庭B3' : '購買B3',
+    roomName: bp.roomName,
+    categoryId: bp.wing as Exclude<TaskCategoryId, 'all'>,
+    isCarry: false,
+    isB3: true,
+    difficulty: bp.difficulty,
+    timeBudgetSec: bp.timeBudgetSec,
+  })),
+  ...PART_B4_TASK_BLUEPRINTS.map((bp) => ({
+    kind: bp.kind,
+    title: bp.title,
+    mapId: bp.mapId,
+    mapLabel: bp.wing === 'gym' ? '体育館B4' : bp.wing === 'roof' ? '屋上B4' : '大学B4',
+    roomName: bp.roomName,
+    categoryId: bp.wing as Exclude<TaskCategoryId, 'all'>,
+    isCarry: false,
+    isB4: true,
+    difficulty: bp.difficulty,
+    timeBudgetSec: bp.timeBudgetSec,
+  })),
+];
+
+/** Returns total unique assignable task spots available for a map (regular + 12 carry). */
+export function getMapCandidateTaskCount(mapId: MapId): number {
+  const regular = MAPS[mapId].taskSpots.filter((s) => !s.isCarry);
+  const carry = getCarryTasksForMap(mapId);
+  return new Set([...regular.map((s) => s.kind), ...carry.map((c) => c.kind)]).size;
+}
 
 export const LOBBY_BOUNDS = { minX: -6.8, maxX: 6.8, minZ: -4.2, maxZ: 5.2 };
 export const LOBBY_COLLIDERS: AABB[] = [

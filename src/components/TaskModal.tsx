@@ -1,15 +1,32 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, X, Volume2, RotateCw, Droplets, Sparkles } from 'lucide-react';
-import { AssignedTask, TaskKind } from '../game/types';
+import { AssignedTask, CarryStage, TaskDifficulty, TaskKind } from '../game/types';
 import { schoolAudio } from '../game/audio';
+import { PART_B2_TASK_BLUEPRINTS, PART_B3_TASK_BLUEPRINTS, PART_B4_TASK_BLUEPRINTS } from '../game/maps';
+import { CarryTaskBody } from './CarryTaskModal';
+import { ClassroomB2Body } from './ClassroomB2Tasks';
+import { SpecialB2Body } from './SpecialB2Tasks';
+import { YardB3Body } from './YardB3Tasks';
+import { CommonB3Body } from './CommonB3Tasks';
+import { GymB4Body } from './GymB4Tasks';
+import { RoofB4Body } from './RoofB4Tasks';
+import { UnivB4Body } from './UnivB4Tasks';
 
 interface Props {
   task: AssignedTask;
+  difficulty?: TaskDifficulty;
   onComplete: (spotId: string) => void;
+  onStageAdvance?: (spotId: string, nextStage: CarryStage) => void;
   onClose: () => void;
 }
 
-export const TaskModal: React.FC<Props> = ({ task, onComplete, onClose }) => {
+export const TaskModal: React.FC<Props> = ({
+  task,
+  difficulty = 'normal',
+  onComplete,
+  onStageAdvance,
+  onClose,
+}) => {
   const [done, setDone] = useState(false);
 
   const finish = () => {
@@ -30,7 +47,10 @@ export const TaskModal: React.FC<Props> = ({ task, onComplete, onClose }) => {
       >
         <div className="flex items-start justify-between mb-3 gap-3">
           <div>
-            <div className="text-[11px] text-[#f5ce52] font-bold">{task.roomName}</div>
+            <div className="text-[11px] text-[#f5ce52] font-bold">
+              {task.isCarry ? '運搬タスク / ' : ''}
+              {task.roomName}
+            </div>
             <h2 className="text-lg font-bold leading-tight">{task.title}</h2>
           </div>
           <button
@@ -48,9 +68,86 @@ export const TaskModal: React.FC<Props> = ({ task, onComplete, onClose }) => {
             <CheckCircle2 className="h-14 w-14 mb-2" />
             <div className="font-bold text-lg">タスク完了！</div>
           </div>
-        ) : (
-          <TaskBody kind={task.kind} onFinish={finish} />
-        )}
+        ) : task.isCarry ? (
+          <CarryTaskBody
+            task={task}
+            difficulty={difficulty}
+            onStageAdvance={(spotId, nextStage) => {
+              if (onStageAdvance) onStageAdvance(spotId, nextStage);
+              else if (nextStage === 'done') onComplete(spotId);
+            }}
+            onClose={onClose}
+          />
+        ) : (() => {
+          const b2 = PART_B2_TASK_BLUEPRINTS.find((b) => b.kind === task.kind);
+          if (b2) {
+            return b2.wing === 'classroom' ? (
+              <ClassroomB2Body
+                kind={b2.kind}
+                difficulty={difficulty}
+                timeBudgetSec={b2.timeBudgetSec}
+                onFinish={finish}
+              />
+            ) : (
+              <SpecialB2Body
+                kind={b2.kind}
+                difficulty={difficulty}
+                timeBudgetSec={b2.timeBudgetSec}
+                onFinish={finish}
+              />
+            );
+          }
+          const b3 = PART_B3_TASK_BLUEPRINTS.find((b) => b.kind === task.kind);
+          if (b3) {
+            return b3.wing === 'yard' ? (
+              <YardB3Body
+                kind={b3.kind}
+                difficulty={difficulty}
+                timeBudgetSec={b3.timeBudgetSec}
+                onFinish={finish}
+              />
+            ) : (
+              <CommonB3Body
+                kind={b3.kind}
+                difficulty={difficulty}
+                timeBudgetSec={b3.timeBudgetSec}
+                onFinish={finish}
+              />
+            );
+          }
+          const b4 = PART_B4_TASK_BLUEPRINTS.find((b) => b.kind === task.kind);
+          if (b4) {
+            if (b4.wing === 'gym') {
+              return (
+                <GymB4Body
+                  kind={b4.kind}
+                  difficulty={difficulty}
+                  timeBudgetSec={b4.timeBudgetSec}
+                  onFinish={finish}
+                />
+              );
+            }
+            if (b4.wing === 'roof') {
+              return (
+                <RoofB4Body
+                  kind={b4.kind}
+                  difficulty={difficulty}
+                  timeBudgetSec={b4.timeBudgetSec}
+                  onFinish={finish}
+                />
+              );
+            }
+            return (
+              <UnivB4Body
+                kind={b4.kind}
+                difficulty={difficulty}
+                timeBudgetSec={b4.timeBudgetSec}
+                onFinish={finish}
+              />
+            );
+          }
+          return <TaskBody kind={task.kind} onFinish={finish} />;
+        })()}
       </div>
     </div>
   );
@@ -413,6 +510,8 @@ const TaskBody: React.FC<{ kind: TaskKind; onFinish: () => void }> = ({ kind, on
     // ===== 10. PIANO SEQUENCE MEMORY TEMPLATE (1 task) =====
     case 'piano_memory':
       return <PianoMemoryMini onFinish={onFinish} />;
+    default:
+      return null;
   }
 };
 

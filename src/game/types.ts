@@ -26,6 +26,38 @@ export type CpuDifficulty = 'easy' | 'normal' | 'hard';
 
 export type ForcedRoleOption = 'random' | RoleId;
 
+export type TaskDifficulty = 'easy' | 'normal' | 'hard';
+
+export type CarryStage = 'pickup' | 'midway' | 'dropoff' | 'done';
+
+export type CarryVisualId =
+  | 'prints'
+  | 'balls'
+  | 'books'
+  | 'instrument'
+  | 'reagents'
+  | 'tray'
+  | 'artset'
+  | 'micreel'
+  | 'firstaid'
+  | 'mop'
+  | 'flyers'
+  | 'exams';
+
+export type CarryTaskKind =
+  | 'carry_prints'
+  | 'carry_balls'
+  | 'carry_books'
+  | 'carry_instrument'
+  | 'carry_reagents'
+  | 'carry_tray'
+  | 'carry_artset'
+  | 'carry_micreel'
+  | 'carry_firstaid'
+  | 'carry_mop'
+  | 'carry_flyers'
+  | 'carry_exams';
+
 export type TaskKind =
   // 教室と廊下 (12)
   | 'blackboard_erase'
@@ -64,7 +96,98 @@ export type TaskKind =
   | 'vault_box'
   | 'scoreboard_set'
   | 'faucet_close'
-  | 'shed_dial';
+  | 'shed_dial'
+  // 運搬タスク全12種 (Part B-1)
+  | CarryTaskKind
+  // 固有タスク前半25種 (Part B-2)
+  | SpecialTaskB2Kind
+  // 固有タスク中盤18種 (Part B-3)
+  | SpecialTaskB3Kind
+  // 固有タスク後半20種 (Part B-4)
+  | SpecialTaskB4Kind;
+
+export type SpecialTaskB4Kind =
+  // E. 体育館・武道場・プール棟系 (8種)
+  | 'gym_light'
+  | 'gym_cable'
+  | 'gym_hoop'
+  | 'gym_tatami'
+  | 'gym_armor'
+  | 'gym_pool_ph'
+  | 'gym_rope'
+  | 'gym_lockerkey'
+  // F. 屋上＆最上階系 (6種)
+  | 'rf_valve'
+  | 'rf_telescope'
+  | 'rf_timer'
+  | 'rf_sign'
+  | 'rf_projector'
+  | 'rf_darkroom'
+  // G. 大学風・別館＆食堂アトリウム系 (6種)
+  | 'un_ticket'
+  | 'un_counter'
+  | 'un_feedback'
+  | 'un_clockgear'
+  | 'un_seminar'
+  | 'un_coffee';
+
+export type SpecialTaskB3Kind =
+  // C. 校庭・グラウンド系 (10種)
+  | 'yd_line'
+  | 'yd_net'
+  | 'yd_vault'
+  | 'yd_hurdle'
+  | 'yd_scoreboard'
+  | 'yd_sand'
+  | 'yd_leaves'
+  | 'yd_flower'
+  | 'yd_faucet'
+  | 'yd_shedlock'
+  // D. 「ロ」の字・購買・生徒会系 (8種)
+  | 'cm_register'
+  | 'cm_vending'
+  | 'cm_budget'
+  | 'cm_poster'
+  | 'cm_shoes'
+  | 'cm_board'
+  | 'cm_umbrella'
+  | 'cm_stamp';
+
+export type SpecialTaskB2Kind =
+  // A. 本館・教室棟系 (10種)
+  | 'cls_chalkboard'
+  | 'cls_attendance'
+  | 'cls_grading'
+  | 'cls_windows'
+  | 'cls_locker'
+  | 'cls_desks'
+  | 'cls_clock'
+  | 'cls_collate'
+  | 'cls_vent'
+  | 'cls_lostfound'
+  // B. 特別教室棟・回廊系 (15種)
+  | 'lib_ddc'
+  | 'lib_scanner'
+  | 'lib_repair'
+  | 'art_mix'
+  | 'art_frame'
+  | 'art_sketch'
+  | 'mus_piano'
+  | 'mus_score'
+  | 'mus_tuner'
+  | 'bc_mixer'
+  | 'bc_script'
+  | 'bc_cd'
+  | 'sci_microscope'
+  | 'sci_balance'
+  | 'sci_label';
+
+export interface StageCoord {
+  x: number;
+  z: number;
+  roomName: string;
+  label: string;
+}
 
 export interface DebugBotPath {
   id: string;
@@ -108,6 +231,15 @@ export interface TaskSpot {
   title: string;
   x: number;
   z: number;
+  category?: string;
+  mapTags?: MapId[];
+  difficulty?: TaskDifficulty;
+  isCarry?: boolean;
+  carryVisualId?: CarryVisualId;
+  steps?: number;
+  pickup?: StageCoord;
+  midway?: StageCoord;
+  dropoff?: StageCoord;
 }
 
 export interface SabotageFixSpot {
@@ -169,6 +301,7 @@ export interface LobbyRules {
   modeId: GameModeId;
   maxPlayers: number;
   taskCount: number;
+  taskDifficulty?: TaskDifficulty;
   roles: RoleCounts;
 }
 
@@ -204,6 +337,8 @@ export interface PlayerState {
   kills?: number;
   protects?: number;
   history?: string[];
+  /** Synced 3D carry item mesh shown in front of player's hands */
+  carryingVisualId?: CarryVisualId | null;
 }
 
 export interface VictimBody {
@@ -226,6 +361,15 @@ export interface AssignedTask {
   x: number;
   z: number;
   completed: boolean;
+  category?: string;
+  difficulty?: TaskDifficulty;
+  isCarry?: boolean;
+  carryVisualId?: CarryVisualId;
+  carryStage?: CarryStage;
+  steps?: number;
+  pickup?: StageCoord;
+  midway?: StageCoord;
+  dropoff?: StageCoord;
 }
 
 export interface ChatMessage {
@@ -363,6 +507,7 @@ export interface GameSettings {
   cameraSensitivity: number;
   cpuDifficulty?: CpuDifficulty;
   forcedRole?: ForcedRoleOption;
+  taskDifficulty?: TaskDifficulty;
 }
 
 export type NetMessage =
@@ -371,8 +516,10 @@ export type NetMessage =
   | { type: 'state_sync'; state: PublicSyncState }
   | { type: 'role_assign'; role: RoleId; tasks: AssignedTask[]; allies: string[] }
   | { type: 'player_move'; x: number; z: number; yaw: number; moving: boolean; editingBoard: boolean }
+  | { type: 'player_carry'; carryingVisualId: CarryVisualId | null }
   | { type: 'chat_send'; text: string; ghostOnly: boolean }
   | { type: 'task_done'; spotId: string }
+  | { type: 'task_stage'; spotId: string; stage: CarryStage }
   | { type: 'action_kill'; targetId: string }
   | { type: 'action_report'; victimId: string }
   | { type: 'action_emergency' }

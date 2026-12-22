@@ -4,6 +4,9 @@ import {
   ActiveSabotage,
   AppScreen,
   AssignedTask,
+  CarryStage,
+  CarryTaskKind,
+  CarryVisualId,
   ChatMessage,
   DebugBotPath,
   GameResult,
@@ -21,7 +24,7 @@ import {
   TaskKind,
   WitnessEvent,
 } from './game/types';
-import { ALL_TASKS_CATALOG, MAPS, getRoomNameAt } from './game/maps';
+import { ALL_TASKS_CATALOG, MAPS, getCarryTasksForMap, getRoomNameAt } from './game/maps';
 import {
   BotMotionState,
   EMERGENCY_INTERACT_RADIUS,
@@ -36,6 +39,7 @@ import {
   defaultRules,
   eliminationLabel,
   generateBotTestimony,
+  getActiveTaskCoord,
   isWolfRole,
   makeBotAppearance,
   pickBotVote,
@@ -140,16 +144,28 @@ export default function App() {
   const [nightSubmitted, setNightSubmitted] = useState(false);
   const [debugVisualize, setDebugVisualize] = useState(false);
   const [myLastProtectedId, setMyLastProtectedId] = useState<string | null>(null);
+  const [fullMapOpen, setFullMapOpen] = useState(false);
+  const [carryShock, setCarryShock] = useState(0);
 
   const [settings, setSettings] = useState<GameSettings>({
     volume: 0.55,
     muted: false,
     cameraSensitivity: 1.0,
     cpuDifficulty: 'normal',
+    taskDifficulty: 'normal',
     forcedRole: 'random',
   });
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+
+  // Smooth decay for fragile carry shock gauge
+  useEffect(() => {
+    if (carryShock <= 0) return;
+    const id = window.setInterval(() => {
+      setCarryShock((s) => (s <= 1.5 ? 0 : s - 1.5));
+    }, 220);
+    return () => window.clearInterval(id);
+  }, [carryShock > 0]);
 
   // Host-only secret authority refs (never leaked to clients!)
   const rolesRef = useRef<Record<string, RoleId>>({});
@@ -588,6 +604,18 @@ export default function App() {
     [commitState, finalizeGameIfWon]
   );
 
+  const setPlayerCarryHost = useCallback(
+    (playerId: string, visualId: CarryVisualId | null) => {
+      commitState((prev) => ({
+        ...prev,
+        players: prev.players.map((p) =>
+          p.id === playerId ? { ...p, carryingVisualId: visualId } : p
+        ),
+      }));
+    },
+    [commitState]
+  );
+
   const completeTaskHost = useCallback(
     (playerId: string, spotId: string) => {
       const list = allTasksRef.current[playerId];
@@ -595,16 +623,24 @@ export default function App() {
       const t = list.find((x) => x.spotId === spotId);
       if (!t || t.completed) return;
       t.completed = true;
+      if (t.isCarry) t.carryStage = 'done';
+
+      const stillCarrying =
+        list.find((x) => !x.completed && x.isCarry && (x.carryStage === 'midway' || x.carryStage === 'dropoff'))
+          ?.carryVisualId ?? null;
 
       if (playerId === myIdRef.current) {
         setMyTasks([...list]);
+        if (!stillCarrying) setCarryShock(0);
       }
 
       commitState((prev) => {
         const next: PublicSyncState = {
           ...prev,
           players: prev.players.map((p) =>
-            p.id === playerId ? { ...p, tasksCompleted: p.tasksCompleted + 1 } : p
+            p.id === playerId
+              ? { ...p, tasksCompleted: p.tasksCompleted + 1, carryingVisualId: stillCarrying }
+              : p
           ),
           taskProgressDone: prev.taskProgressDone + 1,
         };
@@ -613,6 +649,25 @@ export default function App() {
       });
     },
     [commitState, finalizeGameIfWon]
+  );
+
+  const advanceTaskStageHost = useCallback(
+    (playerId: string, spotId: string, nextStage: CarryStage) => {
+      if (nextStage === 'done') {
+        completeTaskHost(playerId, spotId);
+        return;
+      }
+      const list = allTasksRef.current[playerId];
+      if (!list) return;
+      const t = list.find((x) => x.spotId === spotId);
+      if (!t || t.completed) return;
+      t.carryStage = nextStage;
+      if (playerId === myIdRef.current) {
+        setMyTasks([...list]);
+      }
+      setPlayerCarryHost(playerId, t.carryVisualId ?? null);
+    },
+    [completeTaskHost, setPlayerCarryHost]
   );
 
   const triggerSabotageHost = useCallback(
@@ -840,6 +895,10 @@ export default function App() {
         }
       } else if (msg.type === 'task_done') {
         completeTaskHost(peerId, msg.spotId);
+      } else if (msg.type === 'task_stage') {
+        advanceTaskStageHost(peerId, msg.spotId, msg.stage);
+      } else if (msg.type === 'player_carry') {
+        setPlayerCarryHost(peerId, msg.carryingVisualId);
       } else if (msg.type === 'action_kill') {
         performKillHost(peerId, msg.targetId, true);
       } else if (msg.type === 'action_report') {
@@ -1256,9 +1315,11 @@ export default function App() {
   const nearbyTask = useMemo(() => {
     if (syncState.screen !== 'playing') return null;
     return (
-      myTasks.find(
-        (t) => !t.completed && Math.hypot(t.x - localPos.x, t.z - localPos.z) < 2.6
-      ) ?? null
+      myTasks.find((t) => {
+        if (t.completed) return false;
+        const coord = getActiveTaskCoord(t);
+        return Math.hypot(coord.x - localPos.x, coord.z - localPos.z) < 2.8;
+      }) ?? null
     );
   }, [localPos.x, localPos.z, myTasks, syncState.screen]);
 
@@ -1328,6 +1389,46 @@ export default function App() {
       }
     },
     [completeTaskHost]
+  );
+
+  const handleStageAdvance = useCallback(
+    (spotId: string, nextStage: CarryStage) => {
+      if (spotId.startsWith('dbg_preview_')) {
+        if (nextStage === 'done') {
+          setActiveTask(null);
+          setPlayerCarryHost(myIdRef.current, null);
+          setCarryShock(0);
+          return;
+        }
+        setActiveTask((prev) => {
+          if (!prev) return null;
+          setPlayerCarryHost(myIdRef.current, prev.carryVisualId ?? null);
+          return { ...prev, carryStage: nextStage };
+        });
+        return;
+      }
+      if (nextStage === 'done') {
+        handleCompleteTask(spotId);
+        return;
+      }
+      setActiveTask(null);
+      if (isHostRef.current) {
+        advanceTaskStageHost(myIdRef.current, spotId, nextStage);
+      } else {
+        setMyTasks((prev) => {
+          const next = prev.map((t) =>
+            t.spotId === spotId ? { ...t, carryStage: nextStage } : t
+          );
+          const item = next.find((t) => t.spotId === spotId);
+          if (item?.carryVisualId) {
+            netRef.current?.sendToHost({ type: 'player_carry', carryingVisualId: item.carryVisualId });
+          }
+          return next;
+        });
+        netRef.current?.sendToHost({ type: 'task_stage', spotId, stage: nextStage });
+      }
+    },
+    [advanceTaskStageHost, handleCompleteTask, setPlayerCarryHost]
   );
 
   const handleKill = useCallback(() => {
@@ -1479,6 +1580,11 @@ export default function App() {
         onQuickAction: (k) => quickActionRef.current(k),
         onPointerLockChange: setPointerLocked,
         onFaceViewChange: setFaceViewActive,
+        onToggleFullMap: () => setFullMapOpen((v) => !v),
+        onCarryBump: (intensity) => {
+          schoolAudio.playShockWarn();
+          setCarryShock((s) => Math.min(100, s + 20 + intensity * 26));
+        },
       }
     );
     engineRef.current = engine;
@@ -1780,8 +1886,27 @@ export default function App() {
     onToggleDebugVisualize: () => {
       setDebugVisualize((v) => !v);
     },
-    onLaunchTaskPreview: (kind: TaskKind) => {
+    onLaunchTaskPreview: (kind: TaskKind, stage?: CarryStage) => {
       const entry = ALL_TASKS_CATALOG.find((e) => e.kind === kind);
+      const carrySpot = getCarryTasksForMap(syncRef.current.rules.mapId).find((s) => s.kind === kind);
+      if (carrySpot) {
+        setActiveTask({
+          spotId: `dbg_preview_${kind}`,
+          kind,
+          title: carrySpot.title,
+          roomName: carrySpot.roomName,
+          x: carrySpot.x,
+          z: carrySpot.z,
+          completed: false,
+          isCarry: true,
+          carryVisualId: carrySpot.carryVisualId,
+          carryStage: stage ?? 'pickup',
+          pickup: carrySpot.pickup,
+          midway: carrySpot.midway,
+          dropoff: carrySpot.dropoff,
+        });
+        return;
+      }
       setActiveTask({
         spotId: `dbg_preview_${kind}`,
         kind,
@@ -1791,6 +1916,17 @@ export default function App() {
         z: localPos.z,
         completed: false,
       });
+    },
+    onJumpToCarryPoint: (kind: CarryTaskKind, point: 'pickup' | 'dropoff') => {
+      const spot = getCarryTasksForMap(syncRef.current.rules.mapId).find((s) => s.kind === kind);
+      if (!spot) return;
+      const coord = point === 'dropoff' ? spot.dropoff : spot.pickup;
+      if (!coord) return;
+      engineRef.current?.setLocalPosition(coord.x, coord.z, 0);
+      setLocalPos({ x: coord.x, z: coord.z, roomName: coord.roomName });
+      if (point === 'dropoff' && spot.carryVisualId) {
+        setPlayerCarryHost(myIdRef.current, spot.carryVisualId);
+      }
     },
     onTriggerSabotage: (t) => {
       triggerSabotageHost(t);
@@ -2030,6 +2166,10 @@ export default function App() {
           photosRemaining={Math.max(0, 3 - myPhotos.length)}
           seerReports={seerReports}
           sabMenuSignal={sabMenuSignal}
+          carryingVisualId={localPlayer?.carryingVisualId ?? null}
+          carryShock={carryShock}
+          fullMapOpen={fullMapOpen}
+          onToggleFullMap={() => setFullMapOpen((v) => !v)}
           onOpenSettings={() => setSettingsOpen(true)}
           onTriggerTask={handleTriggerTask}
           onFixSabotage={(spotId) => {
@@ -2149,7 +2289,9 @@ export default function App() {
       {activeTask && (
         <TaskModal
           task={activeTask}
+          difficulty={syncState.rules.taskDifficulty ?? settings.taskDifficulty ?? 'normal'}
           onComplete={handleCompleteTask}
+          onStageAdvance={handleStageAdvance}
           onClose={() => setActiveTask(null)}
         />
       )}

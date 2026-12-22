@@ -13,7 +13,7 @@ import {
 } from './types';
 import { LOBBY_BOUNDS, LOBBY_COLLIDERS, MAPS, getRoomNameAt } from './maps';
 import { DEFAULT_EMERGENCY_RADIUS, getMapAllColliders, lerpAngle } from './ai';
-import { moveWithCollisions } from './rules';
+import { getActiveTaskCoord, moveWithCollisions } from './rules';
 import { createProceduralTextures, ProceduralTextureSet, renderLobbyBlackboard } from './textures';
 import {
   buildBasketballHoop,
@@ -41,6 +41,8 @@ export interface EngineCallbacks {
   onQuickAction: (key: 'task' | 'report' | 'kill' | 'emergency' | 'photo') => void;
   onPointerLockChange?: (locked: boolean) => void;
   onFaceViewChange?: (active: boolean) => void;
+  onToggleFullMap?: () => void;
+  onCarryBump?: (intensity: number) => void;
 }
 
 export interface EngineRenderSnapshot {
@@ -116,7 +118,7 @@ export class SchoolGameEngine {
     string,
     { rig: StudentRig; sig: string; walkPhase: number; nextBlinkAt: number; blinkUntil: number }
   > = new Map();
-  private taskMeshes: Map<string, THREE.Group> = new Map();
+  private taskMeshes: Map<string, { group: THREE.Group; stageKey: string }> = new Map();
   private victimMeshes: Map<string, THREE.Group> = new Map();
   private sabotageMeshes: Map<string, THREE.Group> = new Map();
   private doorMeshes: Map<string, { group: THREE.Group; width: number }> = new Map();
@@ -135,6 +137,7 @@ export class SchoolGameEngine {
   private localPos = { x: 0, z: 3.9, yaw: Math.PI };
   private bobPhase = 0;
   private footstepAccum = 0;
+  private carryBumpCooldown = 0;
   private lastTime = performance.now();
   private elapsed = 0;
   private labelAccum = 0;
@@ -1331,6 +1334,7 @@ export class SchoolGameEngine {
         (!isLocal || showLocalBody) &&
         (!isGhost || !localIsAlive || isLocal);
       entry.rig.setGhost(isGhost);
+      entry.rig.setCarrying(isGhost ? null : (p.carryingVisualId ?? null));
 
       if (isLocal) {
         entry.rig.root.position.set(this.localPos.x, 0, this.localPos.z);
@@ -1344,24 +1348,39 @@ export class SchoolGameEngine {
 
   private syncDynamicMarkers() {
     const showInGame = this.snap.screen === 'playing' || this.snap.screen === 'meeting' || this.snap.screen === 'night';
-    const wantedTasks = new Set(
-      showInGame ? this.snap.myTasks.filter((t) => !t.completed).map((t) => t.spotId) : []
-    );
+    const activeMap = new Map<string, { x: number; z: number; color: number; stageKey: string }>();
+    if (showInGame) {
+      for (const t of this.snap.myTasks) {
+        if (t.completed) continue;
+        const coord = getActiveTaskCoord(t);
+        let color = 0xf5ce52;
+        if (t.isCarry) {
+          if (t.carryStage === 'midway') color = 0x5bc0d4;
+          else if (t.carryStage === 'dropoff') color = 0xe8833a;
+          else color = 0xf5b942;
+        }
+        activeMap.set(t.spotId, {
+          x: coord.x,
+          z: coord.z,
+          color,
+          stageKey: `${t.carryStage ?? 'reg'}:${coord.x.toFixed(1)},${coord.z.toFixed(1)}`,
+        });
+      }
+    }
 
-    for (const [id, m] of this.taskMeshes.entries()) {
-      if (!wantedTasks.has(id)) {
-        this.dynamicGroup.remove(m);
+    for (const [id, entry] of this.taskMeshes.entries()) {
+      const target = activeMap.get(id);
+      if (!target || target.stageKey !== entry.stageKey) {
+        this.dynamicGroup.remove(entry.group);
         this.taskMeshes.delete(id);
       }
     }
-    if (showInGame) {
-      for (const t of this.snap.myTasks) {
-        if (t.completed || this.taskMeshes.has(t.spotId)) continue;
-        const m = buildTaskMarker(0xf5ce52);
-        m.position.set(t.x, 0, t.z);
-        this.dynamicGroup.add(m);
-        this.taskMeshes.set(t.spotId, m);
-      }
+    for (const [id, target] of activeMap.entries()) {
+      if (this.taskMeshes.has(id)) continue;
+      const m = buildTaskMarker(target.color);
+      m.position.set(target.x, 0, target.z);
+      this.dynamicGroup.add(m);
+      this.taskMeshes.set(id, { group: m, stageKey: target.stageKey });
     }
 
     // Victim essay-stack props
@@ -1519,8 +1538,8 @@ export class SchoolGameEngine {
     }
 
     // Spin task/sabotage diamonds
-    this.taskMeshes.forEach((m) => {
-      m.children.forEach((c) => {
+    this.taskMeshes.forEach((entry) => {
+      entry.group.children.forEach((c) => {
         if (c.userData.spin) {
           c.rotation.y += dt * 1.8;
           c.position.y = 1.28 + Math.sin(this.elapsed * 2.8) * 0.1;
@@ -1536,8 +1555,12 @@ export class SchoolGameEngine {
       });
     });
 
+    if (this.carryBumpCooldown > 0) this.carryBumpCooldown = Math.max(0, this.carryBumpCooldown - dt);
+
     // Local player movement
     let moving = false;
+    const localPlayer = this.snap.players.find((p) => p.id === this.snap.localPlayerId);
+    const localCarryId = localPlayer?.alive ? (localPlayer.carryingVisualId ?? null) : null;
     if (this.snap.allowMovement && !this.snap.editingBlackboard) {
       let ix = this.joyVec.x;
       let iy = this.joyVec.y;
@@ -1551,7 +1574,7 @@ export class SchoolGameEngine {
         moving = true;
         ix /= Math.max(1, mag);
         iy /= Math.max(1, mag);
-        const speed = 5.6;
+        const speed = localCarryId ? 5.6 * 0.92 : 5.6;
         const sinY = Math.sin(this.camYaw);
         const cosY = Math.cos(this.camYaw);
         // Move relative to camera horizontal angle
@@ -1560,7 +1583,6 @@ export class SchoolGameEngine {
 
         const nextX = this.localPos.x + wx * speed * dt;
         const nextZ = this.localPos.z + wz * speed * dt;
-        const localPlayer = this.snap.players.find((p) => p.id === this.snap.localPlayerId);
         const isGhost = localPlayer && !localPlayer.alive && this.snap.screen === 'playing';
 
         if (isGhost) {
@@ -1570,6 +1592,15 @@ export class SchoolGameEngine {
         } else {
           const { colliders, bounds } = this.getActiveColliders();
           const res = moveWithCollisions(nextX, nextZ, 0.42, colliders, bounds);
+          const bumpDist = Math.hypot(res.x - nextX, res.z - nextZ);
+          if (
+            bumpDist > 0.045 &&
+            this.carryBumpCooldown <= 0 &&
+            (localCarryId === 'reagents' || localCarryId === 'tray')
+          ) {
+            this.carryBumpCooldown = 0.65;
+            this.callbacks.onCarryBump?.(Math.min(1, bumpDist * 8));
+          }
           this.localPos.x = res.x;
           this.localPos.z = res.z;
         }
@@ -1596,6 +1627,7 @@ export class SchoolGameEngine {
       const isLocal = p.id === this.snap.localPlayerId;
       const isMoving = isLocal ? moving : p.moving;
       const isWriting = p.editingBoard || (isLocal && this.snap.editingBlackboard);
+      const isCarrying = Boolean(entry.rig.carryingVisualId) && p.alive;
 
       if (isLocal) {
         const showLocalBody = this.faceInspectMode || this.snap.editingBlackboard;
@@ -1622,6 +1654,7 @@ export class SchoolGameEngine {
         entry.rig.armR.rotation.z = Math.cos(this.elapsed * 3.8) * 0.18;
         entry.rig.elbowR.rotation.x = -0.35;
         entry.rig.armL.rotation.x = -0.25;
+        entry.rig.armL.rotation.z = 0.1;
         entry.rig.elbowL.rotation.x = -0.15;
         entry.rig.legL.rotation.x = 0;
         entry.rig.legR.rotation.x = 0;
@@ -1629,17 +1662,29 @@ export class SchoolGameEngine {
         entry.rig.kneeR.rotation.x = 0;
         entry.rig.bodyGroup.position.y = Math.sin(this.elapsed * 2.2) * 0.012;
       } else if (isMoving) {
-        entry.walkPhase += dt * 11.2;
+        entry.walkPhase += dt * (isCarrying ? 10.2 : 11.2);
         const s = Math.sin(entry.walkPhase);
-        entry.rig.legL.rotation.x = s * 0.5;
-        entry.rig.legR.rotation.x = -s * 0.5;
+        entry.rig.legL.rotation.x = s * (isCarrying ? 0.44 : 0.5);
+        entry.rig.legR.rotation.x = -s * (isCarrying ? 0.44 : 0.5);
         entry.rig.kneeL.rotation.x = Math.max(0, -s) * 0.62;
         entry.rig.kneeR.rotation.x = Math.max(0, s) * 0.62;
-        entry.rig.armL.rotation.x = -s * 0.44;
-        entry.rig.armR.rotation.x = s * 0.44;
-        entry.rig.elbowL.rotation.x = -0.18 - Math.max(0, -s) * 0.25;
-        entry.rig.elbowR.rotation.x = -0.18 - Math.max(0, s) * 0.25;
-        entry.rig.armR.rotation.z = 0;
+        if (isCarrying) {
+          entry.rig.armL.rotation.x = -0.82 + Math.sin(entry.walkPhase) * 0.04;
+          entry.rig.armR.rotation.x = -0.82 - Math.sin(entry.walkPhase) * 0.04;
+          entry.rig.armL.rotation.z = 0.18;
+          entry.rig.armR.rotation.z = -0.18;
+          entry.rig.elbowL.rotation.x = -0.68;
+          entry.rig.elbowR.rotation.x = -0.68;
+          entry.rig.carryAnchor.position.y = 0.78 + Math.abs(Math.cos(entry.walkPhase)) * 0.025;
+          entry.rig.carryAnchor.rotation.z = s * 0.035;
+        } else {
+          entry.rig.armL.rotation.x = -s * 0.44;
+          entry.rig.armR.rotation.x = s * 0.44;
+          entry.rig.armL.rotation.z = 0.1;
+          entry.rig.armR.rotation.z = -0.1;
+          entry.rig.elbowL.rotation.x = -0.18 - Math.max(0, -s) * 0.25;
+          entry.rig.elbowR.rotation.x = -0.18 - Math.max(0, s) * 0.25;
+        }
         entry.rig.bodyGroup.position.y = Math.abs(Math.cos(entry.walkPhase)) * 0.04;
         if (entry.rig.hairTailGroup) {
           entry.rig.hairTailGroup.rotation.x = 0.18 + Math.abs(s) * 0.16;
@@ -1652,11 +1697,23 @@ export class SchoolGameEngine {
         entry.rig.legR.rotation.x *= settle;
         entry.rig.kneeL.rotation.x *= settle;
         entry.rig.kneeR.rotation.x *= settle;
-        entry.rig.armL.rotation.x *= settle;
-        entry.rig.armR.rotation.x *= settle;
-        entry.rig.elbowL.rotation.x = THREE.MathUtils.lerp(entry.rig.elbowL.rotation.x, -0.08, 1 - settle);
-        entry.rig.elbowR.rotation.x = THREE.MathUtils.lerp(entry.rig.elbowR.rotation.x, -0.08, 1 - settle);
-        entry.rig.armR.rotation.z = 0;
+        if (isCarrying) {
+          entry.rig.armL.rotation.x = THREE.MathUtils.lerp(entry.rig.armL.rotation.x, -0.82, 1 - settle);
+          entry.rig.armR.rotation.x = THREE.MathUtils.lerp(entry.rig.armR.rotation.x, -0.82, 1 - settle);
+          entry.rig.armL.rotation.z = THREE.MathUtils.lerp(entry.rig.armL.rotation.z, 0.18, 1 - settle);
+          entry.rig.armR.rotation.z = THREE.MathUtils.lerp(entry.rig.armR.rotation.z, -0.18, 1 - settle);
+          entry.rig.elbowL.rotation.x = THREE.MathUtils.lerp(entry.rig.elbowL.rotation.x, -0.68, 1 - settle);
+          entry.rig.elbowR.rotation.x = THREE.MathUtils.lerp(entry.rig.elbowR.rotation.x, -0.68, 1 - settle);
+          entry.rig.carryAnchor.position.y = 0.78 + Math.sin(this.elapsed * 2.2 + entry.walkPhase) * 0.008;
+          entry.rig.carryAnchor.rotation.z *= settle;
+        } else {
+          entry.rig.armL.rotation.x *= settle;
+          entry.rig.armR.rotation.x *= settle;
+          entry.rig.armL.rotation.z = THREE.MathUtils.lerp(entry.rig.armL.rotation.z, 0.1, 1 - settle);
+          entry.rig.armR.rotation.z = THREE.MathUtils.lerp(entry.rig.armR.rotation.z, -0.1, 1 - settle);
+          entry.rig.elbowL.rotation.x = THREE.MathUtils.lerp(entry.rig.elbowL.rotation.x, -0.08, 1 - settle);
+          entry.rig.elbowR.rotation.x = THREE.MathUtils.lerp(entry.rig.elbowR.rotation.x, -0.08, 1 - settle);
+        }
         entry.rig.bodyGroup.position.y = Math.sin(this.elapsed * 2.0 + entry.walkPhase) * 0.012;
         if (entry.rig.hairTailGroup) {
           entry.rig.hairTailGroup.rotation.x = Math.sin(this.elapsed * 1.6 + entry.walkPhase) * 0.04;
@@ -1689,14 +1746,14 @@ export class SchoolGameEngine {
       this.camera.position.lerp(_camPos.set(0, 2.25, -0.35), damp);
       this.camera.lookAt(_camTarget.set(0, 2.22, -5.0));
     } else if (this.faceInspectMode) {
-      // Front-facing inspection camera (shows your friendly black-dot-eye character & uniform!)
+      // Front-facing inspection camera (shows your friendly character AND held 3D carry item!)
       const fx = Math.sin(this.localPos.yaw);
       const fz = Math.cos(this.localPos.yaw);
-      const dist = 1.38;
+      const dist = 2.05;
       const cx = this.localPos.x + fx * dist;
       const cz = this.localPos.z + fz * dist;
-      this.camera.position.lerp(_camPos.set(cx, 1.34, cz), damp);
-      this.camera.lookAt(_camTarget.set(this.localPos.x, 1.24, this.localPos.z));
+      this.camera.position.lerp(_camPos.set(cx, 1.24, cz), damp);
+      this.camera.lookAt(_camTarget.set(this.localPos.x, 1.02, this.localPos.z));
     } else {
       // True First-Person Shooter (FPS) eye-level camera!
       const bobY = moving ? Math.abs(Math.sin(this.bobPhase)) * 0.036 : Math.sin(this.elapsed * 1.8) * 0.007;
@@ -1845,6 +1902,7 @@ export class SchoolGameEngine {
       if (e.code === 'KeyQ') this.callbacks.onQuickAction('kill');
       if (e.code === 'KeyF') this.callbacks.onQuickAction('emergency');
       if (e.code === 'KeyC') this.callbacks.onQuickAction('photo');
+      if (e.code === 'KeyM') this.callbacks.onToggleFullMap?.();
     }
   };
 

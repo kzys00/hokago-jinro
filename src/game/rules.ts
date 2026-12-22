@@ -1,5 +1,6 @@
 import {
   AABB,
+  AssignedTask,
   CpuDifficulty,
   GameModeId,
   LobbyRules,
@@ -9,9 +10,10 @@ import {
   PlayerState,
   RoleCounts,
   RoleId,
+  TaskDifficulty,
   WitnessEvent,
 } from './types';
-import { MAPS } from './maps';
+import { MAPS, getCarryTasksForMap } from './maps';
 
 // Excludes confusing characters: 0, O, 1, I
 export const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -97,6 +99,7 @@ export function defaultRules(): LobbyRules {
     modeId: 'festival_realtime',
     maxPlayers: 6,
     taskCount: 4,
+    taskDifficulty: 'normal',
     roles: {
       saboteur: 1,
       prankster: 1,
@@ -105,6 +108,48 @@ export function defaultRules(): LobbyRules {
       newspaper: 1,
     },
   };
+}
+
+export interface DifficultyMultiplier {
+  id: TaskDifficulty;
+  label: string;
+  /** Tolerance multiplier (>1 = easier/wider, <1 = stricter/tighter) */
+  tolerance: number;
+  /** Extra step offset (e.g. -1 Easy, 0 Normal, +1 Hard) */
+  stepDelta: number;
+  /** Gauge / shake speed multiplier (<1 slower, >1 faster) */
+  speed: number;
+}
+
+export function getDifficultyMultiplier(diff: TaskDifficulty = 'normal'): DifficultyMultiplier {
+  if (diff === 'easy') {
+    return { id: 'easy', label: 'Easy', tolerance: 1.38, stepDelta: -1, speed: 0.72 };
+  }
+  if (diff === 'hard') {
+    return { id: 'hard', label: 'Hard', tolerance: 0.72, stepDelta: 1, speed: 1.32 };
+  }
+  return { id: 'normal', label: 'Normal', tolerance: 1.0, stepDelta: 0, speed: 1.0 };
+}
+
+export function getActiveTaskCoord(task: AssignedTask): {
+  x: number;
+  z: number;
+  roomName: string;
+  label: string;
+  stage: 'pickup' | 'midway' | 'dropoff' | 'single';
+} {
+  if (task.isCarry) {
+    if (task.carryStage === 'midway' && task.midway) {
+      return { ...task.midway, stage: 'midway' };
+    }
+    if (task.carryStage === 'dropoff' && task.dropoff) {
+      return { ...task.dropoff, stage: 'dropoff' };
+    }
+    if (task.pickup) {
+      return { ...task.pickup, stage: 'pickup' };
+    }
+  }
+  return { x: task.x, z: task.z, roomName: task.roomName, label: task.title, stage: 'single' };
 }
 
 export function getActiveRolesForMode(modeId: GameModeId): {
@@ -129,8 +174,8 @@ export function validateRules(rules: LobbyRules): {
   const specialCount = specials.reduce((acc, k) => acc + rules.roles[k], 0);
   const studentCount = rules.maxPlayers - wolfCount - specialCount;
 
-  if (rules.maxPlayers < 4 || rules.maxPlayers > 10) {
-    return { valid: false, error: '参加人数は4〜10人にしてください。', studentCount, wolfCount, specialCount };
+  if (rules.maxPlayers < 4 || rules.maxPlayers > 20) {
+    return { valid: false, error: '参加人数は4〜20人にしてください。', studentCount, wolfCount, specialCount };
   }
   if (wolfCount < 1) {
     return { valid: false, error: `${roleDisplayName(wolf)}は1人以上必要です。`, studentCount, wolfCount, specialCount };
@@ -141,8 +186,8 @@ export function validateRules(rules: LobbyRules): {
   if (studentCount < 1) {
     return { valid: false, error: '一般の生徒が少なくとも1人必要です。', studentCount, wolfCount, specialCount };
   }
-  if (rules.taskCount < 3 || rules.taskCount > 10) {
-    return { valid: false, error: 'タスク数は3〜10個にしてください。', studentCount, wolfCount, specialCount };
+  if (rules.taskCount < 3 || rules.taskCount > 20) {
+    return { valid: false, error: 'タスク数は3〜20個にしてください。', studentCount, wolfCount, specialCount };
   }
   return { valid: true, error: null, studentCount, wolfCount, specialCount };
 }
@@ -153,10 +198,11 @@ export function clampRoleCount(
   nextVal: number
 ): LobbyRules {
   const maxForWolf = Math.max(1, Math.floor((rules.maxPlayers - 1) / 2));
+  const maxForSpecial = Math.max(2, Math.floor(rules.maxPlayers / 4));
   const clamped =
     key === 'saboteur' || key === 'prankster'
       ? Math.max(1, Math.min(maxForWolf, nextVal))
-      : Math.max(0, Math.min(2, nextVal));
+      : Math.max(0, Math.min(maxForSpecial, nextVal));
   return {
     ...rules,
     roles: {
@@ -195,23 +241,46 @@ export function assignRoles(
   return assigned;
 }
 
-export function pickTasksForPlayer(mapId: MapId, count: number, rng: () => number = Math.random) {
-  const spots = [...MAPS[mapId].taskSpots];
-  for (let i = spots.length - 1; i > 0; i--) {
-    const j = Math.floor(rng() * (i + 1));
-    [spots[i], spots[j]] = [spots[j], spots[i]];
-  }
-  // Every map now has 11–12 unique task spots, so counts 3–10 are strictly duplicate-free!
-  const targetCount = Math.max(1, Math.min(count, spots.length));
-  const picked = spots.slice(0, targetCount);
+export function pickTasksForPlayer(
+  mapId: MapId,
+  count: number,
+  rng: () => number = Math.random
+): AssignedTask[] {
+  const shuffle = <T,>(arr: T[]) => {
+    const out = [...arr];
+    for (let i = out.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [out[i], out[j]] = [out[j], out[i]];
+    }
+    return out;
+  };
+
+  const regulars = shuffle(MAPS[mapId].taskSpots.filter((s) => !s.isCarry));
+  const carries = shuffle(getCarryTasksForMap(mapId));
+  // Guarantee at least 1–2 carry tasks appear in every player's assignment without duplicates!
+  const desiredCarry = Math.min(carries.length, count >= 6 ? 2 : 1);
+  const pickedCarry = carries.slice(0, desiredCarry);
+  const remainingPool = shuffle([...regulars, ...carries.slice(desiredCarry)]);
+  const targetCount = Math.max(1, Math.min(count, pickedCarry.length + remainingPool.length));
+  const picked = shuffle([...pickedCarry, ...remainingPool.slice(0, Math.max(0, targetCount - pickedCarry.length))]);
+
   return picked.map((s) => ({
     spotId: s.id,
     kind: s.kind,
     title: s.title,
-    roomName: s.roomName,
-    x: s.x,
-    z: s.z,
+    roomName: s.isCarry && s.pickup ? s.pickup.roomName : s.roomName,
+    x: s.isCarry && s.pickup ? s.pickup.x : s.x,
+    z: s.isCarry && s.pickup ? s.pickup.z : s.z,
     completed: false,
+    category: s.category,
+    difficulty: s.difficulty ?? 'normal',
+    isCarry: s.isCarry,
+    carryVisualId: s.carryVisualId,
+    carryStage: s.isCarry ? 'pickup' : undefined,
+    steps: s.steps,
+    pickup: s.pickup,
+    midway: s.midway,
+    dropoff: s.dropoff,
   }));
 }
 
@@ -516,6 +585,17 @@ export const BOT_NAMES = [
   '小林サラ',
   '中村リク',
   '加藤ツムギ',
+  '吉田ソウタ',
+  '山田ヒナタ',
+  '佐々木カイ',
+  '山口メイ',
+  '松本アオ',
+  '井上コトネ',
+  '木村ハヤト',
+  '林ユズハ',
+  '斎藤ナギ',
+  '清水リオ',
+  '山崎シオン',
 ];
 
 export const STUDENT_PALETTE: PlayerAppearance[] = [
@@ -529,6 +609,16 @@ export const STUDENT_PALETTE: PlayerAppearance[] = [
   { color: '#9BA35E', colorName: 'オリーブ', hairStyle: 'center', hairColor: '#46372C', useCardigan: true, hasGlasses: false },
   { color: '#D08B92', colorName: 'オールドローズ', hairStyle: 'bob', hairColor: '#3B2823', useCardigan: false, hasGlasses: false },
   { color: '#8A8FA6', colorName: 'スレート', hairStyle: 'short', hairColor: '#1E2026', useCardigan: false, hasGlasses: true },
+  { color: '#B57B63', colorName: 'アンバー', hairStyle: 'center', hairColor: '#33251F', useCardigan: false, hasGlasses: false },
+  { color: '#6E8F7B', colorName: 'モス', hairStyle: 'short', hairColor: '#27292C', useCardigan: true, hasGlasses: false },
+  { color: '#9E6F88', colorName: 'プラム', hairStyle: 'ponytail', hairColor: '#2F2127', useCardigan: true, hasGlasses: false },
+  { color: '#5D7496', colorName: 'インディゴ', hairStyle: 'glasses_short', hairColor: '#1E232C', useCardigan: false, hasGlasses: true },
+  { color: '#C79F59', colorName: 'ハニー', hairStyle: 'bob', hairColor: '#4A3826', useCardigan: false, hasGlasses: false },
+  { color: '#7D9996', colorName: 'フォグ', hairStyle: 'center', hairColor: '#2C2F33', useCardigan: true, hasGlasses: true },
+  { color: '#BD6E75', colorName: 'ベイクドピンク', hairStyle: 'ponytail', hairColor: '#382522', useCardigan: false, hasGlasses: false },
+  { color: '#788864', colorName: 'リーフ', hairStyle: 'short', hairColor: '#2B2621', useCardigan: false, hasGlasses: false },
+  { color: '#8C7B9E', colorName: 'ラベンダー', hairStyle: 'bob', hairColor: '#2D2736', useCardigan: true, hasGlasses: false },
+  { color: '#B88D72', colorName: 'ミルクティー', hairStyle: 'center', hairColor: '#4F3B2B', useCardigan: false, hasGlasses: true },
 ];
 
 export function makeBotAppearance(index: number): PlayerAppearance {

@@ -11,7 +11,7 @@ import {
   Send,
   X,
 } from 'lucide-react';
-import { ChatMessage, GameModeId, LobbyRules, MapId, PlayerState } from '../game/types';
+import { ChatMessage, GameModeId, LobbyRules, MapId, PlayerState, TaskDifficulty } from '../game/types';
 import {
   clampRoleCount,
   getActiveRolesForMode,
@@ -284,48 +284,77 @@ export const LobbyHUD: React.FC<Props> = ({
                 </div>
               </div>
 
-              {/* 3. Max Players & Task Count */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="flex items-center gap-4">
-                  <span className="w-20 text-[#f1efea]/70 text-sm">参加人数</span>
-                  <button
-                    type="button"
-                    onClick={() => onUpdateRules({ ...rules, maxPlayers: Math.max(4, rules.maxPlayers - 1) })}
-                    className="h-8 w-8 rounded border border-[#f1efea]/30 hover:bg-white/10 cursor-pointer"
-                  >
-                    −
-                  </button>
-                  <span className="w-10 text-center font-mono-code text-lg text-[#f5ce52] font-semibold">
-                    {rules.maxPlayers}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onUpdateRules({ ...rules, maxPlayers: Math.min(10, rules.maxPlayers + 1) })}
-                    className="h-8 w-8 rounded border border-[#f1efea]/30 hover:bg-white/10 cursor-pointer"
-                  >
-                    ＋
-                  </button>
+              {/* 3. Max Players, Task Count & Difficulty */}
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="flex items-center gap-4">
+                    <span className="w-20 text-[#f1efea]/70 text-sm">参加人数</span>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateRules({ ...rules, maxPlayers: Math.max(4, rules.maxPlayers - 1) })}
+                      className="h-8 w-8 rounded border border-[#f1efea]/30 hover:bg-white/10 cursor-pointer"
+                    >
+                      −
+                    </button>
+                    <span className="w-10 text-center font-mono-code text-lg text-[#f5ce52] font-semibold">
+                      {rules.maxPlayers}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateRules({ ...rules, maxPlayers: Math.min(20, rules.maxPlayers + 1) })}
+                      className="h-8 w-8 rounded border border-[#f1efea]/30 hover:bg-white/10 cursor-pointer"
+                    >
+                      ＋
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-4">
+                    <span className="w-20 text-[#f1efea]/70 text-sm">タスク数</span>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateRules({ ...rules, taskCount: Math.max(3, rules.taskCount - 1) })}
+                      className="h-8 w-8 rounded border border-[#f1efea]/30 hover:bg-white/10 cursor-pointer"
+                    >
+                      −
+                    </button>
+                    <span className="w-10 text-center font-mono-code text-lg text-[#f5ce52] font-semibold">
+                      {rules.taskCount}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateRules({ ...rules, taskCount: Math.min(20, rules.taskCount + 1) })}
+                      className="h-8 w-8 rounded border border-[#f1efea]/30 hover:bg-white/10 cursor-pointer"
+                    >
+                      ＋
+                    </button>
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-4">
-                  <span className="w-20 text-[#f1efea]/70 text-sm">タスク数</span>
-                  <button
-                    type="button"
-                    onClick={() => onUpdateRules({ ...rules, taskCount: Math.max(3, rules.taskCount - 1) })}
-                    className="h-8 w-8 rounded border border-[#f1efea]/30 hover:bg-white/10 cursor-pointer"
-                  >
-                    −
-                  </button>
-                  <span className="w-10 text-center font-mono-code text-lg text-[#f5ce52] font-semibold">
-                    {rules.taskCount}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onUpdateRules({ ...rules, taskCount: Math.min(10, rules.taskCount + 1) })}
-                    className="h-8 w-8 rounded border border-[#f1efea]/30 hover:bg-white/10 cursor-pointer"
-                  >
-                    ＋
-                  </button>
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-5">
+                  <span className="w-24 shrink-0 text-[#f1efea]/70 text-sm">タスク難易度</span>
+                  <div className="flex flex-wrap gap-x-6 gap-y-1.5">
+                    {(
+                      [
+                        ['easy', 'Easy（ゆったり）'],
+                        ['normal', 'Normal（標準）'],
+                        ['hard', 'Hard（手応え）'],
+                      ] as [TaskDifficulty, string][]
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        data-testid={`difficulty-${id}`}
+                        onClick={() => onUpdateRules({ ...rules, taskDifficulty: id })}
+                        className={`pb-0.5 text-sm text-left transition-colors cursor-pointer ${
+                          (rules.taskDifficulty ?? 'normal') === id
+                            ? 'chalk-active font-semibold'
+                            : 'text-[#f1efea]/80 hover:text-[#f5ce52]'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 

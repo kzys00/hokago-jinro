@@ -227,6 +227,108 @@ class SchoolAudio {
       });
     }
   }
+
+  // ===== Tactile Mini-Game & Carry SFX (Part B-1) =====
+  public playClick() {
+    this.playTone(980 + Math.random() * 140, 0.032, 'triangle', 0.11, 0, 420);
+    this.playNoise(0.018, 0.06, 2800, 'highpass');
+  }
+
+  public playSnap() {
+    this.playTone(420, 0.045, 'square', 0.06, 0, 880);
+    this.playTone(880, 0.075, 'sine', 0.14, 0.025, 1120);
+  }
+
+  public playScrub() {
+    this.playNoise(0.055, 0.055, 1500 + Math.random() * 700, 'bandpass');
+  }
+
+  public playBeep(freq = 760) {
+    this.playTone(freq, 0.07, 'sine', 0.12);
+  }
+
+  public playErrorBuzz() {
+    this.playTone(170, 0.14, 'sawtooth', 0.11, 0, 128);
+    this.playTone(135, 0.16, 'square', 0.06, 0.08, 108);
+  }
+
+  public playShockWarn() {
+    this.playTone(820, 0.08, 'sawtooth', 0.09, 0, 480);
+    this.playTone(960, 0.11, 'triangle', 0.12, 0.08, 640);
+  }
+
+  public playDialTick(pitchBoost = 0) {
+    this.playTone(620 + pitchBoost * 240, 0.022, 'triangle', 0.085, 0, 320);
+  }
+
+  public playTapeZip() {
+    this.playNoise(0.14, 0.09, 2400, 'bandpass', 0);
+    this.playTone(540, 0.09, 'sine', 0.05, 0.02, 1100);
+  }
+
+  public playCarryPickup() {
+    this.playTone(392, 0.09, 'triangle', 0.13, 0);
+    this.playTone(523.25, 0.14, 'sine', 0.15, 0.07);
+    this.playTone(659.25, 0.18, 'sine', 0.14, 0.14);
+  }
+
+  public playCarryDrop() {
+    this.playTone(220, 0.09, 'triangle', 0.14, 0, 110);
+    this.playNoise(0.08, 0.09, 650, 'lowpass');
+    this.playTone(587.33, 0.18, 'sine', 0.13, 0.06);
+  }
+
+  // ===== Part B-4 Continuous Feedback Tone (un_feedback) =====
+  private feedbackOsc: OscillatorNode | null = null;
+  private feedbackGain: GainNode | null = null;
+
+  public updateFeedbackSqueal(intensity: number, freq = 2480) {
+    const clamped = Math.max(0, Math.min(1, intensity));
+    if (clamped <= 0.02) {
+      this.stopFeedbackSqueal();
+      return;
+    }
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain) return;
+    try {
+      if (!this.feedbackOsc || !this.feedbackGain) {
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        g.gain.value = 0.0001;
+        osc.connect(g);
+        g.connect(this.masterGain);
+        osc.start();
+        this.feedbackOsc = osc;
+        this.feedbackGain = g;
+      }
+      this.feedbackOsc.frequency.setTargetAtTime(freq, ctx.currentTime, 0.04);
+      this.feedbackGain.gain.setTargetAtTime(clamped * 0.075, ctx.currentTime, 0.05);
+    } catch {
+      this.stopFeedbackSqueal();
+    }
+  }
+
+  public stopFeedbackSqueal() {
+    if (this.feedbackOsc) {
+      try {
+        this.feedbackOsc.stop();
+        this.feedbackOsc.disconnect();
+      } catch {
+        // ignore stop errors
+      }
+      this.feedbackOsc = null;
+    }
+    if (this.feedbackGain) {
+      try {
+        this.feedbackGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.feedbackGain = null;
+    }
+  }
 }
 
 export const schoolAudio = new SchoolAudio();

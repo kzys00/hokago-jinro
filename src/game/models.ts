@@ -1,11 +1,12 @@
 import * as THREE from 'three';
-import { PlayerAppearance } from './types';
+import { CarryVisualId, PlayerAppearance } from './types';
 
 export interface StudentRig {
   root: THREE.Group;
   bodyGroup: THREE.Group;
   headGroup: THREE.Group;
   hairTailGroup: THREE.Group | null;
+  carryAnchor: THREE.Group;
   armL: THREE.Group;
   armR: THREE.Group;
   elbowL: THREE.Group;
@@ -17,8 +18,10 @@ export interface StudentRig {
   ring: THREE.Mesh;
   shadow: THREE.Mesh;
   materials: THREE.Material[];
+  carryingVisualId: CarryVisualId | null;
   setBlink: (closed: boolean) => void;
   setGhost: (ghost: boolean) => void;
+  setCarrying: (id: CarryVisualId | null) => void;
   dispose: () => void;
 }
 
@@ -447,6 +450,44 @@ export function buildStudentCharacter(
     headGroup.add(gL, gR, bridge, templeL, templeR);
   }
 
+  const carryAnchor = new THREE.Group();
+  carryAnchor.position.set(0, 0.78, 0.34);
+  bodyGroup.add(carryAnchor);
+
+  let currentCarryId: CarryVisualId | null = null;
+  let currentCarryGroup: THREE.Group | null = null;
+
+  const disposeObjectTree = (grp: THREE.Group) => {
+    const mats = new Set<THREE.Material>();
+    grp.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (mesh.isMesh) {
+        mesh.geometry?.dispose();
+        if (Array.isArray(mesh.material)) {
+          mesh.material.forEach((m) => mats.add(m));
+        } else if (mesh.material) {
+          mats.add(mesh.material);
+        }
+      }
+    });
+    mats.forEach((m) => m.dispose());
+  };
+
+  const setCarrying = (id: CarryVisualId | null) => {
+    if (id === currentCarryId) return;
+    if (currentCarryGroup) {
+      carryAnchor.remove(currentCarryGroup);
+      disposeObjectTree(currentCarryGroup);
+      currentCarryGroup = null;
+    }
+    currentCarryId = id;
+    if (id) {
+      const prop = buildCarryPropMesh(id);
+      carryAnchor.add(prop);
+      currentCarryGroup = prop;
+    }
+  };
+
   const setBlink = (closed: boolean) => {
     eyeGroup.scale.y = closed ? 0.14 : 1.0;
   };
@@ -462,11 +503,12 @@ export function buildStudentCharacter(
     shadow.visible = !ghost;
   };
 
-  return {
+  const rig: StudentRig = {
     root,
     bodyGroup,
     headGroup,
     hairTailGroup,
+    carryAnchor,
     armL: leftArm.shoulder,
     armR: rightArm.shoulder,
     elbowL: leftArm.elbow,
@@ -478,9 +520,14 @@ export function buildStudentCharacter(
     ring,
     shadow,
     materials,
+    get carryingVisualId() {
+      return currentCarryId;
+    },
     setBlink,
     setGhost,
+    setCarrying,
     dispose() {
+      setCarrying(null);
       root.traverse((obj) => {
         if ((obj as THREE.Mesh).isMesh) {
           (obj as THREE.Mesh).geometry.dispose();
@@ -489,6 +536,289 @@ export function buildStudentCharacter(
       materials.forEach((m) => m.dispose());
     },
   };
+  return rig;
+}
+
+/**
+ * 12 distinct multi-part procedural 3D carry prop meshes held in front of student's hands.
+ * Origin sits roughly at the center of grip so it aligns naturally with carryAnchor (0, 0.78, 0.34).
+ */
+export function buildCarryPropMesh(visualId: CarryVisualId): THREE.Group {
+  const g = new THREE.Group();
+  const mk = (color: number, roughness = 0.65, metalness = 0.05) =>
+    new THREE.MeshStandardMaterial({ color, roughness, metalness });
+
+  switch (visualId) {
+    case 'prints': {
+      // Stacked print bundles + kraft wrapper + yellow masking tape strips
+      const paper = mk(0xf6f3eb, 0.92);
+      const band = mk(0xc49f6e, 0.85);
+      const tape = mk(0xe8c456, 0.55);
+      for (let i = 0; i < 3; i++) {
+        const ream = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.065, 0.24), paper);
+        ream.position.set(i === 1 ? 0.015 : -0.01, -0.055 + i * 0.068, 0);
+        ream.rotation.y = (i - 1) * 0.06;
+        ream.castShadow = true;
+        g.add(ream);
+      }
+      const wrap = new THREE.Mesh(new THREE.BoxGeometry(0.33, 0.09, 0.09), band);
+      wrap.position.set(0, 0.01, 0);
+      const t1 = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.21, 0.245), tape);
+      t1.position.set(-0.08, 0.01, 0);
+      const t2 = t1.clone();
+      t2.position.x = 0.08;
+      g.add(wrap, t1, t2);
+      break;
+    }
+    case 'balls': {
+      // Green PE wire basket holding basketball, volleyball & soccer ball
+      const basketMat = mk(0x3f7c66, 0.6, 0.2);
+      const base = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.03, 0.28), basketMat);
+      base.position.y = -0.09;
+      g.add(base);
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(0.19, 0.016, 6, 4), basketMat);
+      rim.rotation.set(Math.PI / 2, 0, Math.PI / 4);
+      rim.scale.set(1.22, 0.96, 1);
+      rim.position.y = 0.07;
+      g.add(rim);
+      const postGeo = new THREE.CylinderGeometry(0.012, 0.012, 0.16, 6);
+      for (const [px, pz] of [[-0.16, -0.12], [0.16, -0.12], [-0.16, 0.12], [0.16, 0.12]]) {
+        const post = new THREE.Mesh(postGeo, basketMat);
+        post.position.set(px, -0.01, pz);
+        g.add(post);
+      }
+      const bball = new THREE.Mesh(new THREE.SphereGeometry(0.088, 12, 10), mk(0xd4713b, 0.72));
+      bball.position.set(-0.08, 0.02, -0.01);
+      const vball = new THREE.Mesh(new THREE.SphereGeometry(0.078, 12, 10), mk(0xf4f1e6, 0.65));
+      vball.position.set(0.09, 0.025, 0.02);
+      const sball = new THREE.Mesh(new THREE.SphereGeometry(0.068, 12, 10), mk(0x3c434d, 0.65));
+      sball.position.set(0.01, 0.1, -0.02);
+      g.add(bball, vball, sball);
+      break;
+    }
+    case 'books': {
+      // Cardboard crate with colorful upright/stacked library books
+      const boxMat = mk(0xb89268, 0.88);
+      const crateBottom = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.14, 0.26), boxMat);
+      crateBottom.position.y = -0.04;
+      crateBottom.castShadow = true;
+      g.add(crateBottom);
+      const colors = [0x9e3b38, 0x3b5878, 0x3f7c66, 0xd4a44a, 0x6b5278];
+      colors.forEach((col, i) => {
+        const h = 0.2 + (i % 3) * 0.032;
+        const bk = new THREE.Mesh(new THREE.BoxGeometry(0.052, h, 0.2), mk(col, 0.74));
+        bk.position.set(-0.12 + i * 0.06, 0.05 + h * 0.28, 0);
+        bk.rotation.z = (i - 2) * 0.04;
+        g.add(bk);
+      });
+      break;
+    }
+    case 'instrument': {
+      // Dark wooden instrument hard case with brass latches & curved handle
+      const caseMat = mk(0x3a2b25, 0.52, 0.15);
+      const brass = mk(0xd8b865, 0.32, 0.72);
+      const body = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.22, 0.14), caseMat);
+      body.position.y = -0.01;
+      body.castShadow = true;
+      const trim = new THREE.Mesh(new THREE.BoxGeometry(0.47, 0.022, 0.148), brass);
+      trim.position.y = 0.02;
+      const handle = new THREE.Mesh(new THREE.TorusGeometry(0.055, 0.012, 8, 14, Math.PI), mk(0x1f1918, 0.5));
+      handle.position.set(0, 0.1, 0);
+      const l1 = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.045, 0.02), brass);
+      l1.position.set(-0.14, 0.02, 0.075);
+      const l2 = l1.clone();
+      l2.position.x = 0.14;
+      const badge = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.014, 12), brass);
+      badge.rotation.x = Math.PI / 2;
+      badge.position.set(0, -0.03, 0.074);
+      g.add(body, trim, handle, l1, l2, badge);
+      break;
+    }
+    case 'reagents': {
+      // Lab caddy with foam block & 4 glowing pastel glass flasks
+      const caddyMat = mk(0x6e8599, 0.55, 0.25);
+      const foam = mk(0xe8e4dc, 0.94);
+      const caddy = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.1, 0.24), caddyMat);
+      caddy.position.y = -0.06;
+      const pad = new THREE.Mesh(new THREE.BoxGeometry(0.33, 0.05, 0.21), foam);
+      pad.position.y = -0.005;
+      g.add(caddy, pad);
+      const liquids = [0x5bc0d4, 0xd4655a, 0xf5ce52, 0x6ba38d];
+      liquids.forEach((col, i) => {
+        const x = -0.105 + i * 0.07;
+        const tube = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.026, 0.028, 0.17, 10),
+          new THREE.MeshStandardMaterial({
+            color: col,
+            emissive: col,
+            emissiveIntensity: 0.22,
+            roughness: 0.2,
+            metalness: 0.08,
+            transparent: true,
+            opacity: 0.88,
+          })
+        );
+        tube.position.set(x, 0.08, 0);
+        const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.029, 0.029, 0.028, 10), mk(0x2e343d, 0.6));
+        cap.position.set(x, 0.175, 0);
+        g.add(tube, cap);
+      });
+      break;
+    }
+    case 'tray': {
+      // Wooden tea tray with two teacups, cake plate & folded napkin
+      const trayMat = mk(0x8a6445, 0.62);
+      const ceramic = mk(0xf5f2eb, 0.35);
+      const tea = mk(0x6b915e, 0.28);
+      const base = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.024, 0.28), trayMat);
+      base.position.y = -0.03;
+      base.castShadow = true;
+      const rimN = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.035, 0.02), trayMat);
+      rimN.position.set(0, -0.01, -0.13);
+      const rimS = rimN.clone();
+      rimS.position.z = 0.13;
+      const rimW = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.035, 0.28), trayMat);
+      rimW.position.set(-0.2, -0.01, 0);
+      const rimE = rimW.clone();
+      rimE.position.x = 0.2;
+      g.add(base, rimN, rimS, rimW, rimE);
+      for (const cx of [-0.11, 0.11]) {
+        const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.032, 0.075, 12), ceramic);
+        cup.position.set(cx, 0.015, -0.04);
+        const liq = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.036, 0.01, 10), tea);
+        liq.position.set(cx, 0.048, -0.04);
+        g.add(cup, liq);
+      }
+      const plate = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.055, 0.018, 14), ceramic);
+      plate.position.set(0, -0.008, 0.055);
+      const napkin = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.014, 0.09), mk(0xd4655a, 0.85));
+      napkin.position.set(0, -0.01, -0.06);
+      napkin.rotation.y = 0.35;
+      g.add(plate, napkin);
+      break;
+    }
+    case 'artset': {
+      // Art supply box + palette + paint tubes + miniature plaster bust
+      const box = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.14, 0.25), mk(0xc4b8a4, 0.8));
+      box.position.y = -0.04;
+      box.castShadow = true;
+      const palette = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.016, 12), mk(0xd4b080, 0.72));
+      palette.scale.set(1.15, 1, 0.82);
+      palette.position.set(-0.07, 0.04, 0.03);
+      palette.rotation.y = 0.3;
+      const bustBase = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.055, 0.08, 10), mk(0xf0eee8, 0.86));
+      bustBase.position.set(0.1, 0.07, -0.02);
+      const bustHead = new THREE.Mesh(new THREE.SphereGeometry(0.048, 10, 8), mk(0xf0eee8, 0.86));
+      bustHead.scale.set(0.85, 1.15, 0.9);
+      bustHead.position.set(0.1, 0.145, -0.02);
+      g.add(box, palette, bustBase, bustHead);
+      const cols = [0xd4655a, 0x5b82a6, 0xf5ce52];
+      cols.forEach((c, i) => {
+        const tube = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.085, 8), mk(c, 0.4));
+        tube.rotation.z = Math.PI / 2;
+        tube.position.set(-0.08, 0.058, -0.06 + i * 0.034);
+        g.add(tube);
+      });
+      break;
+    }
+    case 'micreel': {
+      // Broadcast orange/slate cable reel drum + coiled black cable + 2 wireless mics
+      const frame = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.04, 0.22), mk(0x303642, 0.5, 0.4));
+      frame.position.y = -0.1;
+      const flangeL = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 0.022, 16), mk(0xd4655a, 0.45));
+      flangeL.rotation.z = Math.PI / 2;
+      flangeL.position.set(-0.08, 0.04, 0);
+      const flangeR = flangeL.clone();
+      flangeR.position.x = 0.08;
+      const coil = new THREE.Mesh(new THREE.CylinderGeometry(0.108, 0.108, 0.135, 16), mk(0x1f2228, 0.78));
+      coil.rotation.z = Math.PI / 2;
+      coil.position.set(0, 0.04, 0);
+      const crank = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.09, 0.025), mk(0xf5ce52, 0.45));
+      crank.position.set(0.105, 0.075, 0.055);
+      const mic1 = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.012, 0.14, 8), mk(0x4c5460, 0.4, 0.6));
+      mic1.position.set(-0.125, 0.08, -0.04);
+      const micTop = new THREE.Mesh(new THREE.SphereGeometry(0.022, 10, 8), mk(0x282d36, 0.7, 0.5));
+      micTop.position.set(-0.125, 0.155, -0.04);
+      g.add(frame, flangeL, flangeR, coil, crank, mic1, micTop);
+      break;
+    }
+    case 'firstaid': {
+      // Classic white metal medical kit with red cross emblem & chrome handle
+      const body = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.2, 0.22), mk(0xf2efe9, 0.42, 0.2));
+      body.position.y = -0.01;
+      body.castShadow = true;
+      const crossMat = mk(0xc94238, 0.45);
+      const cH = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.032, 0.012), crossMat);
+      cH.position.set(0, -0.005, 0.112);
+      const cV = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.11, 0.012), crossMat);
+      cV.position.set(0, -0.005, 0.112);
+      const cHBack = cH.clone();
+      cHBack.position.z = -0.112;
+      const cVBack = cV.clone();
+      cVBack.position.z = -0.112;
+      const handle = new THREE.Mesh(new THREE.TorusGeometry(0.055, 0.012, 6, 14, Math.PI), mk(0x8c96a0, 0.3, 0.75));
+      handle.position.set(0, 0.09, 0);
+      g.add(body, cH, cV, cHBack, cVBack, handle);
+      break;
+    }
+    case 'mop': {
+      // Blue rectangular school mop bucket + water surface + angled wooden mop stick
+      const bucketMat = mk(0x3f759e, 0.48);
+      const bucket = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.22, 0.24), bucketMat);
+      bucket.position.y = -0.03;
+      bucket.castShadow = true;
+      const water = new THREE.Mesh(new THREE.PlaneGeometry(0.28, 0.2), mk(0x7cc4db, 0.18, 0.12));
+      water.rotation.x = -Math.PI / 2;
+      water.position.y = 0.082;
+      const wringer = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.09, 0.23), mk(0xf5ce52, 0.55));
+      wringer.position.set(0.1, 0.09, 0);
+      const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.74, 8), mk(0xc29864, 0.7));
+      stick.position.set(-0.08, 0.24, 0.02);
+      stick.rotation.z = 0.26;
+      const head = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.045, 0.11), mk(0xeae5d8, 0.92));
+      head.position.set(-0.02, -0.01, 0.02);
+      g.add(bucket, water, wringer, stick, head);
+      break;
+    }
+    case 'flyers': {
+      // Corrugated box taped crosswise with colorful peeking flyer edges
+      const box = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.22, 0.26), mk(0xc29666, 0.85));
+      box.position.y = -0.01;
+      box.castShadow = true;
+      const tapeMat = mk(0xe8d9a0, 0.52);
+      const tX = new THREE.Mesh(new THREE.BoxGeometry(0.345, 0.035, 0.045), tapeMat);
+      tX.position.set(0, 0.095, 0);
+      const tZ = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.035, 0.265), tapeMat);
+      tZ.position.set(0, 0.095, 0);
+      const flyerA = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.016, 0.14), mk(0xd4655a, 0.72));
+      flyerA.position.set(-0.05, 0.11, -0.02);
+      flyerA.rotation.y = 0.22;
+      const flyerB = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.016, 0.12), mk(0x6ba38d, 0.72));
+      flyerB.position.set(0.06, 0.116, 0.03);
+      flyerB.rotation.y = -0.18;
+      g.add(box, tX, tZ, flyerA, flyerB);
+      break;
+    }
+    case 'exams': {
+      // Sealed cream security exam bag with red strap, wax seal & brass lock clasp
+      const bag = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.26, 0.11), mk(0xefe8d6, 0.76));
+      bag.position.y = 0.0;
+      bag.castShadow = true;
+      const flap = new THREE.Mesh(new THREE.BoxGeometry(0.385, 0.09, 0.116), mk(0xd9ceb4, 0.78));
+      flap.position.set(0, 0.09, 0.002);
+      const strap = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.27, 0.122), mk(0xb84036, 0.55));
+      const lock = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.055, 0.03), mk(0xd8b865, 0.3, 0.75));
+      lock.position.set(0, 0.03, 0.068);
+      const seal = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.015, 14), mk(0xc93b32, 0.42));
+      seal.rotation.x = Math.PI / 2;
+      seal.position.set(0.1, 0.065, 0.062);
+      const handle = new THREE.Mesh(new THREE.TorusGeometry(0.05, 0.011, 6, 12, Math.PI), mk(0x8a6d4b, 0.65));
+      handle.position.set(0, 0.132, 0);
+      g.add(bag, flap, strap, lock, seal, handle);
+      break;
+    }
+  }
+  return g;
 }
 
 /** Composite rounded Japanese school desk + matching chair sitting flush on y=0. */

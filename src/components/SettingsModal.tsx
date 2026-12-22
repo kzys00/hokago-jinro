@@ -1,7 +1,27 @@
 import React, { useState } from 'react';
 import { Volume2, VolumeX, LogOut, X, ChevronDown, ChevronRight } from 'lucide-react';
-import { ALL_TASKS_CATALOG } from '../game/maps';
-import { AssignedTask, CpuDifficulty, ForcedRoleOption, GameSettings, SabotageType, TaskKind } from '../game/types';
+import {
+  ALL_TASKS_CATALOG,
+  PART_B2_TASK_BLUEPRINTS,
+  PART_B3_TASK_BLUEPRINTS,
+  PART_B4_TASK_BLUEPRINTS,
+  TASK_CATEGORY_OPTIONS,
+  TaskCategoryId,
+} from '../game/maps';
+import {
+  AssignedTask,
+  CarryStage,
+  CarryTaskKind,
+  CpuDifficulty,
+  ForcedRoleOption,
+  GameSettings,
+  SabotageType,
+  SpecialTaskB2Kind,
+  SpecialTaskB3Kind,
+  SpecialTaskB4Kind,
+  TaskDifficulty,
+  TaskKind,
+} from '../game/types';
 
 export interface DebugActions {
   onForceMeeting: () => void;
@@ -11,7 +31,8 @@ export interface DebugActions {
   myTasks?: AssignedTask[];
   debugVisualize: boolean;
   onToggleDebugVisualize: () => void;
-  onLaunchTaskPreview: (kind: TaskKind) => void;
+  onLaunchTaskPreview: (kind: TaskKind, stage?: CarryStage) => void;
+  onJumpToCarryPoint?: (kind: CarryTaskKind, point: 'pickup' | 'dropoff') => void;
   onTriggerSabotage: (type: SabotageType) => void;
   onPreviewResult: (winner: 'students' | 'wolves') => void;
   onTestDummyPhoto: () => void;
@@ -34,6 +55,27 @@ export const SettingsModal: React.FC<Props> = ({
 }) => {
   const [debugOpen, setDebugOpen] = useState(false);
   const [selectedTaskKind, setSelectedTaskKind] = useState<TaskKind>(ALL_TASKS_CATALOG[0].kind);
+  const carryCatalog = ALL_TASKS_CATALOG.filter((e) => e.kind.startsWith('carry_'));
+  const [selectedCarryKind, setSelectedCarryKind] = useState<CarryTaskKind>(
+    (carryCatalog[0]?.kind ?? 'carry_prints') as CarryTaskKind
+  );
+  const [selectedB2Kind, setSelectedB2Kind] = useState<SpecialTaskB2Kind>(
+    PART_B2_TASK_BLUEPRINTS[0].kind
+  );
+  const [selectedB3Kind, setSelectedB3Kind] = useState<SpecialTaskB3Kind>(
+    PART_B3_TASK_BLUEPRINTS[0].kind
+  );
+  const [selectedB4Kind, setSelectedB4Kind] = useState<SpecialTaskB4Kind>(
+    PART_B4_TASK_BLUEPRINTS[0].kind
+  );
+  const [categoryFilter, setCategoryFilter] = useState<TaskCategoryId>('all');
+  const filteredCatalog =
+    categoryFilter === 'all'
+      ? ALL_TASKS_CATALOG
+      : ALL_TASKS_CATALOG.filter((e) => e.categoryId === categoryFilter);
+  const effectiveSelectedTaskKind = filteredCatalog.some((e) => e.kind === selectedTaskKind)
+    ? selectedTaskKind
+    : (filteredCatalog[0]?.kind ?? ALL_TASKS_CATALOG[0].kind);
 
   return (
     <div
@@ -113,9 +155,24 @@ export const SettingsModal: React.FC<Props> = ({
             </select>
           </div>
 
+          <div className="flex items-center justify-between gap-3">
+            <span className="font-medium">タスク難易度</span>
+            <select
+              value={settings.taskDifficulty ?? 'normal'}
+              onChange={(e) =>
+                onChange({ ...settings, taskDifficulty: e.target.value as TaskDifficulty })
+              }
+              className="rounded bg-[#1a2230] border border-white/20 px-2.5 py-1 text-xs text-[#f1efea]"
+            >
+              <option value="easy">Easy（ゆったり）</option>
+              <option value="normal">Normal（標準）</option>
+              <option value="hard">Hard（手応え）</option>
+            </select>
+          </div>
+
           <div className="rounded bg-white/5 border border-white/10 p-3 text-xs space-y-1 text-[#f1efea]/80">
             <div className="font-bold text-[#f1efea] mb-1">操作説明</div>
-            <div>PC：WASD / 矢印 移動 · クリックでFPS視点 · Esc解除 · V正面確認</div>
+            <div>PC：WASD / 矢印 移動 · クリックでFPS視点 · Esc解除 · V正面確認 · M地図</div>
             <div>キー：E タスク/復旧 / R 通報 / Q キル / F 妨害・緊急 / C 撮影</div>
             <div>スマホ：左下スティック移動 · 右画面スワイプ視点回転</div>
           </div>
@@ -216,19 +273,39 @@ export const SettingsModal: React.FC<Props> = ({
                     )}
                   </div>
 
-                  {/* All 35 task mini-games test launcher */}
+                  {/* All 110 task mini-games test launcher with 8-category filter */}
                   <div className="rounded bg-black/28 border border-white/12 p-2 space-y-1.5">
-                    <div className="text-[#f5ce52] font-bold">タスク全35種テストランチャー</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[#f5ce52] font-bold">タスク全{ALL_TASKS_CATALOG.length}種ランチャー</span>
+                      <span className="text-[9.5px] text-[#9bd0ba]">運搬12＋固有63＝75種完</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {TASK_CATEGORY_OPTIONS.map((cat) => (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          data-testid={`debug-cat-${cat.id}`}
+                          onClick={() => setCategoryFilter(cat.id)}
+                          className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold cursor-pointer transition-colors ${
+                            categoryFilter === cat.id
+                              ? 'bg-[#f5ce52] text-[#1a202c]'
+                              : 'bg-white/10 text-[#f1efea]/75 hover:bg-white/20'
+                          }`}
+                        >
+                          {cat.label}
+                        </button>
+                      ))}
+                    </div>
                     <div className="flex gap-1.5">
                       <select
                         data-testid="debug-task-select"
-                        value={selectedTaskKind}
+                        value={effectiveSelectedTaskKind}
                         onChange={(e) => setSelectedTaskKind(e.target.value as TaskKind)}
                         className="flex-1 min-w-0 rounded bg-[#1a2230] border border-white/20 px-1.5 py-1 text-[10.5px] text-[#f1efea]"
                       >
-                        {ALL_TASKS_CATALOG.map((entry, idx) => (
+                        {filteredCatalog.map((entry, idx) => (
                           <option key={entry.kind} value={entry.kind}>
-                            {idx + 1}. [{entry.mapLabel}] {entry.title}
+                            {idx + 1}. [{entry.mapLabel}/{entry.difficulty ?? 'normal'}] {entry.title} ({entry.kind})
                           </option>
                         ))}
                       </select>
@@ -236,10 +313,158 @@ export const SettingsModal: React.FC<Props> = ({
                         type="button"
                         data-testid="debug-launch-task"
                         onClick={() => {
-                          debugActions.onLaunchTaskPreview(selectedTaskKind);
+                          debugActions.onLaunchTaskPreview(effectiveSelectedTaskKind);
                           onClose();
                         }}
                         className="shrink-0 rounded bg-[#f5ce52] text-[#1e252e] font-bold px-2.5 py-1 text-[10.5px] cursor-pointer"
+                      >
+                        起動
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Dedicated 12 Carry Task Quick Test Box */}
+                  <div className="rounded bg-[#2a2117]/75 border border-[#e8833a]/45 p-2 space-y-1.5">
+                    <div className="text-[#f5b942] font-bold">運搬タスク12種クイック検証</div>
+                    <select
+                      data-testid="debug-carry-select"
+                      value={selectedCarryKind}
+                      onChange={(e) => setSelectedCarryKind(e.target.value as CarryTaskKind)}
+                      className="w-full rounded bg-[#1a2230] border border-white/20 px-1.5 py-1 text-[10.5px] text-[#f1efea]"
+                    >
+                      {carryCatalog.map((entry) => (
+                        <option key={entry.kind} value={entry.kind}>
+                          {entry.title}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="grid grid-cols-3 gap-1">
+                      <button
+                        type="button"
+                        data-testid="debug-carry-pickup"
+                        onClick={() => {
+                          debugActions.onJumpToCarryPoint?.(selectedCarryKind, 'pickup');
+                          onClose();
+                        }}
+                        className="rounded bg-[#8a6d33] hover:bg-[#a6843d] px-1.5 py-1 text-[10px] font-bold cursor-pointer"
+                      >
+                        受取地点へ飛ぶ
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="debug-carry-dropoff"
+                        onClick={() => {
+                          debugActions.onJumpToCarryPoint?.(selectedCarryKind, 'dropoff');
+                          onClose();
+                        }}
+                        className="rounded bg-[#b8652e] hover:bg-[#cf7336] px-1.5 py-1 text-[10px] font-bold cursor-pointer"
+                      >
+                        配達地点へ飛ぶ
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="debug-carry-launch"
+                        onClick={() => {
+                          debugActions.onLaunchTaskPreview(selectedCarryKind, 'pickup');
+                          onClose();
+                        }}
+                        className="rounded bg-[#f5ce52] text-[#1e252e] font-bold px-1.5 py-1 text-[10px] cursor-pointer"
+                      >
+                        タスクを起動
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Dedicated Part B-2 25 Unique Tasks Launcher */}
+                  <div className="rounded bg-[#1a2433]/85 border border-[#6ba38d]/45 p-2 space-y-1.5">
+                    <div className="text-[#9bd0ba] font-bold">
+                      固有タスク前半{PART_B2_TASK_BLUEPRINTS.length}種（Part B-2）クイック検証
+                    </div>
+                    <div className="flex gap-1.5">
+                      <select
+                        data-testid="debug-b2-select"
+                        value={selectedB2Kind}
+                        onChange={(e) => setSelectedB2Kind(e.target.value as SpecialTaskB2Kind)}
+                        className="flex-1 min-w-0 rounded bg-[#141c28] border border-white/20 px-1.5 py-1 text-[10.5px] text-[#f1efea]"
+                      >
+                        {PART_B2_TASK_BLUEPRINTS.map((bp, idx) => (
+                          <option key={bp.kind} value={bp.kind}>
+                            {idx + 1}. [{bp.roomName}] {bp.title} ({bp.timeBudgetSec}s)
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        data-testid="debug-b2-launch"
+                        onClick={() => {
+                          debugActions.onLaunchTaskPreview(selectedB2Kind);
+                          onClose();
+                        }}
+                        className="shrink-0 rounded bg-[#6ba38d] text-[#14201c] font-bold px-2.5 py-1 text-[10.5px] cursor-pointer"
+                      >
+                        起動
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Dedicated Part B-3 18 Unique Tasks Launcher */}
+                  <div className="rounded bg-[#221d2d]/85 border border-[#c99b5b]/45 p-2 space-y-1.5">
+                    <div className="text-[#e8c682] font-bold">
+                      固有タスク中盤{PART_B3_TASK_BLUEPRINTS.length}種（Part B-3）クイック検証
+                    </div>
+                    <div className="flex gap-1.5">
+                      <select
+                        data-testid="debug-b3-select"
+                        value={selectedB3Kind}
+                        onChange={(e) => setSelectedB3Kind(e.target.value as SpecialTaskB3Kind)}
+                        className="flex-1 min-w-0 rounded bg-[#141c28] border border-white/20 px-1.5 py-1 text-[10.5px] text-[#f1efea]"
+                      >
+                        {PART_B3_TASK_BLUEPRINTS.map((bp, idx) => (
+                          <option key={bp.kind} value={bp.kind}>
+                            {idx + 1}. [{bp.roomName}] {bp.title} ({bp.timeBudgetSec}s)
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        data-testid="debug-b3-launch"
+                        onClick={() => {
+                          debugActions.onLaunchTaskPreview(selectedB3Kind);
+                          onClose();
+                        }}
+                        className="shrink-0 rounded bg-[#e5b94e] text-[#1a202c] font-bold px-2.5 py-1 text-[10.5px] cursor-pointer"
+                      >
+                        起動
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Dedicated Part B-4 20 Unique Tasks Launcher */}
+                  <div className="rounded bg-[#1a2833]/85 border border-[#5b82a6]/50 p-2 space-y-1.5">
+                    <div className="text-[#95c4e6] font-bold">
+                      固有タスク後半{PART_B4_TASK_BLUEPRINTS.length}種（Part B-4）クイック検証
+                    </div>
+                    <div className="flex gap-1.5">
+                      <select
+                        data-testid="debug-b4-select"
+                        value={selectedB4Kind}
+                        onChange={(e) => setSelectedB4Kind(e.target.value as SpecialTaskB4Kind)}
+                        className="flex-1 min-w-0 rounded bg-[#141c28] border border-white/20 px-1.5 py-1 text-[10.5px] text-[#f1efea]"
+                      >
+                        {PART_B4_TASK_BLUEPRINTS.map((bp, idx) => (
+                          <option key={bp.kind} value={bp.kind}>
+                            {idx + 1}. [{bp.roomName}/{bp.difficulty}] {bp.title} ({bp.timeBudgetSec}s)
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        data-testid="debug-b4-launch"
+                        onClick={() => {
+                          debugActions.onLaunchTaskPreview(selectedB4Kind);
+                          onClose();
+                        }}
+                        className="shrink-0 rounded bg-[#5b82a6] text-white font-bold px-2.5 py-1 text-[10.5px] cursor-pointer"
                       >
                         起動
                       </button>
