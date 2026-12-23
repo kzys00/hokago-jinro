@@ -6,10 +6,8 @@ import {
   AlertTriangle,
   ZapOff,
   Search,
-  Shield,
   Camera,
   Skull,
-  Moon,
   Lock,
   Bell,
   CloudFog,
@@ -34,7 +32,6 @@ import {
 import { MAPS } from '../game/maps';
 import {
   eliminationLabel,
-  formatMMSS,
   getActiveTaskCoord,
   isWolfRole,
   roleDisplayName,
@@ -66,9 +63,7 @@ interface Props {
   taskProgressDone: number;
   taskProgressTotal: number;
   phaseLabel: string;
-  phaseTimer: number;
   dayNumber: number;
-  isNight: boolean;
   sabotage: ActiveSabotage | null;
   victims: VictimBody[];
   nearbyTaskSpotId: string | null;
@@ -108,7 +103,6 @@ export const GameHUD: React.FC<Props> = ({
   taskProgressDone,
   taskProgressTotal,
   phaseLabel,
-  phaseTimer,
   dayNumber,
   sabotage,
   victims,
@@ -168,13 +162,13 @@ export const GameHUD: React.FC<Props> = ({
 
   const canTask = nearbyTaskSpotId !== null;
   const canFix = nearbySabotageFixId !== null;
-  const canReport = modeId === 'festival_realtime' && myAlive && nearbyVictimId !== null && sabotage?.type !== 'chalk_fog';
+  const canReport = myAlive && nearbyVictimId !== null && sabotage?.type !== 'chalk_fog';
   const canKill = myAlive && isWolf && killTarget !== null && killCooldown <= 0;
   const canEmergency =
     myAlive && nearbyEmergency && emergencyUsesLeft > 0 && sabotage?.type !== 'chalk_fog';
   const canSeer = myAlive && myRole === 'seer' && roleTarget !== null && roleCooldown <= 0;
   const canPhoto =
-    myAlive && myRole === 'newspaper' && modeId === 'festival_realtime' && photosRemaining > 0 && roleCooldown <= 0;
+    myAlive && myRole === 'newspaper' && photosRemaining > 0 && roleCooldown <= 0;
 
   const lastSeerReport = seerReports.length > 0 ? seerReports[seerReports.length - 1] : null;
 
@@ -381,30 +375,12 @@ export const GameHUD: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* TOP CENTER: Phase / Large MM:SS Break Countdown / Role / Sabotage Alert */}
+      {/* TOP CENTER: Phase / Role / Sabotage Alert */}
       <div className="fixed top-4 left-1/2 -translate-x-1/2 flex flex-col items-center gap-1.5 pointer-events-auto">
-        <div
-          className={`hud-panel px-4 py-1.5 rounded-md flex items-center gap-3 text-xs whitespace-nowrap border ${
-            modeId === 'night_class' && phaseTimer <= 15
-              ? 'border-[#e5b94e] shadow-[0_0_18px_rgba(229,185,78,0.42)]'
-              : 'border-white/15'
-          }`}
-        >
+        <div className="hud-panel px-4 py-1.5 rounded-md flex items-center gap-3 text-xs whitespace-nowrap border border-white/15">
           <span className="font-bold text-[#f5ce52]">
             {dayNumber}日目 · {phaseLabel}
           </span>
-          {modeId === 'night_class' && (
-            <span
-              data-testid="break-countdown"
-              className={`font-mono-code text-base font-bold tracking-wider px-2 py-0.5 rounded ${
-                phaseTimer <= 15
-                  ? 'bg-[#b84b40]/65 text-[#f5ce52] animate-pulse'
-                  : 'bg-white/10 text-[#f1efea]'
-              }`}
-            >
-              {formatMMSS(phaseTimer)}
-            </span>
-          )}
           <span className="text-[#f1efea]/40">|</span>
           <span className={isWolf ? 'text-[#f2958b] font-bold' : 'text-[#9bd0ba] font-bold'}>
             {myAlive ? roleDisplayName(myRole) : '幽霊（見学）'}
@@ -535,7 +511,7 @@ export const GameHUD: React.FC<Props> = ({
             onClick={onTriggerTask}
           />
 
-          {modeId === 'festival_realtime' && myAlive && (
+          {myAlive && (
             <ActionBtn
               label="通報"
               hotkey="R"
@@ -546,7 +522,7 @@ export const GameHUD: React.FC<Props> = ({
             />
           )}
 
-          {isWolf && myAlive && modeId === 'festival_realtime' && (
+          {isWolf && myAlive && (
             <>
               <ActionBtn
                 label={eliminationLabel(modeId)}
@@ -570,26 +546,8 @@ export const GameHUD: React.FC<Props> = ({
               />
             </>
           )}
-          {isWolf && myAlive && modeId === 'night_class' && (
-            <>
-              <div className="hud-panel px-2.5 py-2 rounded-lg text-[10px] text-[#f1efea]/65 border border-white/12 text-center leading-tight">
-                居残り
-                <div className="text-[#f5ce52]">授業時間に発動</div>
-              </div>
-              <ActionBtn
-                label="妨害"
-                hotkey="F"
-                active={sabotageCooldown <= 0 && sabotage === null}
-                cooldown={sabotageCooldown}
-                cooldownMax={22}
-                color="#c97b55"
-                icon={<ZapOff className="h-5 w-5" />}
-                onClick={() => setSabMenuOpen((v) => !v)}
-              />
-            </>
-          )}
 
-          {myRole === 'seer' && myAlive && modeId === 'festival_realtime' && (
+          {myRole === 'seer' && myAlive && (
             <ActionBtn
               label="調査"
               active={canSeer}
@@ -600,20 +558,8 @@ export const GameHUD: React.FC<Props> = ({
               onClick={onUseRoleAction}
             />
           )}
-          {myRole === 'seer' && myAlive && modeId === 'night_class' && (
-            <div className="hud-panel px-2.5 py-2 rounded-lg text-[10px] text-[#f1efea]/65 border border-white/12 text-center leading-tight">
-              調査
-              <div className="text-[#f5ce52]">授業時間に発動</div>
-            </div>
-          )}
-          {myRole === 'monitor' && myAlive && modeId === 'night_class' && (
-            <div className="hud-panel px-2.5 py-2 rounded-lg text-[10px] text-[#f1efea]/65 border border-white/12 text-center leading-tight">
-              護衛
-              <div className="text-[#f5ce52]">授業時間に発動</div>
-            </div>
-          )}
 
-          {myRole === 'newspaper' && myAlive && modeId === 'festival_realtime' && (
+          {myRole === 'newspaper' && myAlive && (
             <ActionBtn
               label={`撮影(${photosRemaining})`}
               hotkey="C"
@@ -973,142 +919,3 @@ const ActionBtn: React.FC<{
   );
 };
 
-/** Dedicated midnight-blue (#171D2B) Class Time (Night) action modal for `night_class` mode. */
-export const NightActionOverlay: React.FC<{
-  myRole: RoleId;
-  myAlive: boolean;
-  players: PlayerState[];
-  localPlayerId: string;
-  allyIds?: string[];
-  lastProtectedId?: string | null;
-  seerReports?: SeerReport[];
-  remainingSec: number;
-  submitted: boolean;
-  onSubmit: (action: 'kill' | 'seer' | 'protect' | 'skip', targetId?: string) => void;
-}> = ({
-  myRole,
-  myAlive,
-  players,
-  localPlayerId,
-  allyIds = [],
-  lastProtectedId = null,
-  seerReports = [],
-  remainingSec,
-  submitted,
-  onSubmit,
-}) => {
-  const candidates = players.filter((p) => {
-    if (!p.alive || p.id === localPlayerId) return false;
-    if (myRole === 'saboteur' && allyIds.includes(p.id)) return false;
-    return true;
-  });
-  const canAct = myAlive && (myRole === 'saboteur' || myRole === 'seer' || myRole === 'monitor');
-  const actionType =
-    myRole === 'saboteur' ? 'kill' : myRole === 'seer' ? 'seer' : 'protect';
-  const heading =
-    myRole === 'saboteur'
-      ? '授業時間（夜）：居残り対象'
-      : myRole === 'seer'
-      ? '授業時間（夜）：調査対象'
-      : myRole === 'monitor'
-      ? '授業時間（夜）：護衛対象'
-      : '授業時間（夜）：自習中';
-  const sub =
-    myRole === 'saboteur'
-      ? '仲間（同じ妨害者）は選択できません。今夜はスキップも可能です。'
-      : myRole === 'seer'
-      ? '選んだ生徒が妨害者かどうかを判定し、メモに記録します。'
-      : myRole === 'monitor'
-      ? '自分自身は護衛できません（前回と同じ人の連続護衛も不可）。'
-      : '明朝のホームルームまで静かにノートを見返して待機しましょう。';
-
-  return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-[#171D2B]/90 backdrop-blur-[2px] px-4">
-      <div
-        data-testid="night-action-modal"
-        className="w-full max-w-md rounded-md border border-[#f5ce52]/35 bg-[#171D2B] shadow-[0_24px_70px_rgba(0,0,0,0.65)] p-6 text-[#f1efea] anim-pop"
-      >
-        <div className="flex items-center justify-between mb-2">
-          <div className="flex items-center gap-2">
-            <Moon className="h-5 w-5 text-[#f5ce52]" />
-            <h2 className="text-base sm:text-lg font-bold">{heading}</h2>
-          </div>
-          <span className="font-mono-code text-base font-bold text-[#f5ce52] bg-white/10 px-2.5 py-0.5 rounded">
-            {formatMMSS(remainingSec)}
-          </span>
-        </div>
-        <p className="text-xs text-[#c7d2e6]/80 mb-4 leading-relaxed">{sub}</p>
-
-        {!canAct ? (
-          <div className="rounded border border-white/12 bg-white/5 p-4 text-center space-y-2">
-            <p className="text-sm text-[#e3e9f5] font-medium">
-              夜の教室で静かに待機中...
-            </p>
-            <p className="text-xs text-[#9fb1ce]">
-              全員の行動が完了すると、自動で明朝のホームルームへ進みます。
-            </p>
-          </div>
-        ) : submitted ? (
-          <div className="rounded border border-[#6ba38d]/45 bg-[#283b33]/55 p-5 text-center space-y-2">
-            <p className="text-sm text-[#9bd0ba] font-bold">
-              選択を送信しました
-            </p>
-            <p className="text-xs text-[#c7d2e6]/80">
-              他の役職者の行動完了を待っています...
-            </p>
-          </div>
-        ) : (
-          <div className="space-y-3">
-            <div className="grid grid-cols-2 gap-2">
-              {candidates.map((p) => {
-                const blockedConsecutive = myRole === 'monitor' && lastProtectedId === p.id;
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    disabled={blockedConsecutive}
-                    onClick={() => onSubmit(actionType, p.id)}
-                    className="flex items-center gap-2 rounded bg-white/8 hover:bg-[#f5ce52]/25 disabled:opacity-35 disabled:cursor-not-allowed border border-white/15 px-3 py-2.5 text-left text-xs font-bold transition-colors cursor-pointer"
-                  >
-                    <span className="h-3 w-3 rounded-full shrink-0" style={{ backgroundColor: p.appearance.color }} />
-                    <span className="truncate">{p.name}</span>
-                    {blockedConsecutive ? (
-                      <span className="ml-auto text-[9px] text-[#f2958b]">連続不可</span>
-                    ) : (
-                      <>
-                        {myRole === 'monitor' && <Shield className="h-3.5 w-3.5 ml-auto text-[#6ba38d]" />}
-                        {myRole === 'seer' && <Search className="h-3.5 w-3.5 ml-auto text-[#5b82a6]" />}
-                        {myRole === 'saboteur' && <Skull className="h-3.5 w-3.5 ml-auto text-[#d4655a]" />}
-                      </>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-            <button
-              type="button"
-              onClick={() => onSubmit('skip')}
-              className="w-full h-9 rounded border border-white/20 text-xs text-[#f1efea]/80 hover:bg-white/10 cursor-pointer"
-            >
-              今夜は行動しない（スキップ）
-            </button>
-          </div>
-        )}
-
-        {myRole === 'seer' && seerReports.length > 0 && (
-          <div className="mt-4 pt-3 border-t border-white/12 space-y-1 text-[11px]">
-            <div className="font-bold text-[#f5ce52] mb-1">これまでの調査メモ</div>
-            {seerReports.map((r, i) => (
-              <div key={`${r.targetId}_${i}`} className="flex items-center justify-between">
-                <span className="text-[#c7d2e6]/75">{r.dayOrPhase} · {r.targetName}</span>
-                <span className={r.isWolf ? 'text-[#f2958b] font-bold' : 'text-[#9bd0ba] font-bold'}>
-                  {r.isWolf ? '【黒】' : '【白】'}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-};

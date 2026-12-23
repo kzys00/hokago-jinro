@@ -1,19 +1,11 @@
 import React from 'react';
-import {
-  BookOpen,
-  Camera,
-  Eye,
-  Shield,
-  Skull,
-  ZapOff,
-} from 'lucide-react';
-import { GameModeId, PlayerAppearance, RoleId } from '../game/types';
+import { BookOpen, Camera, Eye, Skull } from 'lucide-react';
+import { PlayerAppearance, RoleId } from '../game/types';
 import { isWolfRole, roleDisplayName, roleShortDesc } from '../game/rules';
 import { StudentAvatar } from './StudentAvatar';
 
 interface Props {
   role: RoleId;
-  modeId: GameModeId;
   playerName: string;
   playerAppearance?: PlayerAppearance;
   allyNames: string[];
@@ -22,14 +14,10 @@ interface Props {
 
 function RoleIcon({ role, className }: { role: RoleId; className?: string }) {
   switch (role) {
-    case 'saboteur':
-      return <ZapOff className={className} />;
     case 'prankster':
       return <Skull className={className} />;
     case 'seer':
       return <Eye className={className} />;
-    case 'monitor':
-      return <Shield className={className} />;
     case 'newspaper':
       return <Camera className={className} />;
     default:
@@ -39,7 +27,6 @@ function RoleIcon({ role, className }: { role: RoleId; className?: string }) {
 
 export const RoleRevealOverlay: React.FC<Props> = ({
   role,
-  modeId,
   playerName,
   playerAppearance,
   allyNames,
@@ -57,7 +44,7 @@ export const RoleRevealOverlay: React.FC<Props> = ({
     >
       <div className="relative w-full max-w-md rounded-md bg-chalkboard border-[8px] border-[#73573e] p-7 text-center text-[#f1efea] shadow-2xl font-chalk anim-pop">
         <div className="text-[11px] tracking-[0.22em] text-[#f5ce52]/85 mb-3">
-          {modeId === 'night_class' ? '通常授業モード' : '文化祭モード'} · 役職発表
+          いつでもキル（文化祭） · 役職発表
         </div>
 
         <div className="flex justify-center mb-4">

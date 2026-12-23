@@ -19,6 +19,103 @@ import { MAPS, getCarryTasksForMap } from './maps';
 export const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const PEER_PREFIX = 'schoolwolf-v1-';
 
+// ===== Game Feel & Movement Physics Constants (Part 1) =====
+export const MAX_SIM_DT = 0.05;
+export const MIN_SIM_DT = 0.001;
+/** 1 - exp(-19.2 * 0.12) ≈ 0.90 → reaches 90% speed in ~0.12s */
+export const MOVE_ACCEL_RATE = 19.2;
+/** 1 - exp(-14.4 * 0.16) ≈ 0.90 → drops 90% speed in ~0.16s */
+export const MOVE_DECEL_RATE = 14.4;
+export const JOYSTICK_DEADZONE = 0.12;
+export const CAM_PULL_IN_RATE = 22.0;
+export const CAM_PULL_OUT_RATE = 5.5;
+
+export function clampDeltaTime(rawDt: number): number {
+  if (!Number.isFinite(rawDt)) return 1 / 60;
+  return Math.min(Math.max(rawDt, MIN_SIM_DT), MAX_SIM_DT);
+}
+
+export function expDampAlpha(rate: number, dt: number): number {
+  return 1 - Math.exp(-rate * dt);
+}
+
+export function expDamp(current: number, target: number, rate: number, dt: number): number {
+  return current + (target - current) * expDampAlpha(rate, dt);
+}
+
+/**
+ * Radial deadzone with smooth linear remapping from [deadzone..1] -> [0..1]
+ * so small thumb jitter produces zero movement and crossing the threshold has zero pop.
+ */
+export function applyJoystickDeadzone(
+  x: number,
+  y: number,
+  deadzone = JOYSTICK_DEADZONE
+): { x: number; y: number } {
+  const mag = Math.hypot(x, y);
+  if (mag <= deadzone) return { x: 0, y: 0 };
+  const clampedMag = Math.min(1, mag);
+  const rescaled = (clampedMag - deadzone) / Math.max(1e-6, 1 - deadzone);
+  const s = rescaled / mag;
+  return { x: x * s, y: y * s };
+}
+
+/**
+ * Normalize 2D input so diagonal WASD/Arrow keys never move faster than cardinal keys,
+ * while preserving analog magnitude below 1.0 for touch joysticks.
+ */
+export function normalizeMoveInput(ix: number, iy: number): { x: number; y: number; mag: number } {
+  const mag = Math.hypot(ix, iy);
+  if (mag < 1e-4) return { x: 0, y: 0, mag: 0 };
+  if (mag > 1) {
+    return { x: ix / mag, y: iy / mag, mag: 1 };
+  }
+  return { x: ix, y: iy, mag };
+}
+
+/**
+ * Frame-rate independent exponential inertia for character horizontal velocity.
+ * Accelerates briskly (~0.12s rise) and decelerates smoothly (~0.16s stop).
+ */
+export function stepVelocityInertia(
+  vx: number,
+  vz: number,
+  dirX: number,
+  dirZ: number,
+  maxSpeed: number,
+  dt: number,
+  accelRate = MOVE_ACCEL_RATE,
+  decelRate = MOVE_DECEL_RATE
+): { vx: number; vz: number; speed: number } {
+  const inputMag = Math.hypot(dirX, dirZ);
+  const targetVx = dirX * maxSpeed;
+  const targetVz = dirZ * maxSpeed;
+  const rate = inputMag > 0.01 ? accelRate : decelRate;
+  const alpha = expDampAlpha(rate, dt);
+  let nvx = vx + (targetVx - vx) * alpha;
+  let nvz = vz + (targetVz - vz) * alpha;
+  if (inputMag <= 0.01 && Math.hypot(nvx, nvz) < 0.02) {
+    nvx = 0;
+    nvz = 0;
+  }
+  return { vx: nvx, vz: nvz, speed: Math.hypot(nvx, nvz) };
+}
+
+/**
+ * Asymmetric third-person camera distance smoothing:
+ * pulls in rapidly when approaching walls, eases back out gently when leaving corners.
+ */
+export function smoothCameraDistanceAsymmetric(
+  currentDist: number,
+  targetDist: number,
+  dt: number,
+  pullInRate = CAM_PULL_IN_RATE,
+  pullOutRate = CAM_PULL_OUT_RATE
+): number {
+  const rate = targetDist < currentDist ? pullInRate : pullOutRate;
+  return expDamp(currentDist, targetDist, rate, dt);
+}
+
 export function generateRoomCode(rng: () => number = Math.random): string {
   let code = '';
   for (let i = 0; i < 6; i++) {
@@ -48,14 +145,10 @@ export function roleDisplayName(role: RoleId): string {
   switch (role) {
     case 'student':
       return '生徒';
-    case 'saboteur':
-      return '妨害者';
     case 'prankster':
       return 'イタズラ屋';
     case 'seer':
       return '占い師';
-    case 'monitor':
-      return '指摘者';
     case 'newspaper':
       return '新聞部';
   }
@@ -65,25 +158,21 @@ export function roleShortDesc(role: RoleId): string {
   switch (role) {
     case 'student':
       return 'タスクを完了し、会議で怪しい人物を見つけよう。';
-    case 'saboteur':
-      return '授業時間（夜）に生徒を居残りにさせ、サボタージュで混乱させよう。';
     case 'prankster':
-      return 'いつでも生徒に反省文を書かせられる。サボタージュも活用しよう。';
+      return 'いつでも生徒に反省文100枚を書かせられる。サボタージュも活用しよう。';
     case 'seer':
-      return '怪しい生徒を調査して、妨害者・イタズラ屋か判定できる。';
-    case 'monitor':
-      return '授業時間（夜）に生徒を1人護衛し、居残りから守れる。';
+      return '怪しい生徒を調査して、イタズラ屋か判定できる。';
     case 'newspaper':
       return '現場の瞬間を写真に収め、会議で証拠として提出できる。';
   }
 }
 
 export function isWolfRole(role?: RoleId): boolean {
-  return role === 'saboteur' || role === 'prankster';
+  return role === 'prankster';
 }
 
-export function eliminationLabel(modeId: GameModeId): string {
-  return modeId === 'night_class' ? '居残り' : '反省文100枚';
+export function eliminationLabel(_modeId?: GameModeId): string {
+  return '反省文100枚';
 }
 
 export function formatMMSS(totalSeconds: number): string {
@@ -101,10 +190,8 @@ export function defaultRules(): LobbyRules {
     taskCount: 4,
     taskDifficulty: 'normal',
     roles: {
-      saboteur: 1,
       prankster: 1,
       seer: 1,
-      monitor: 1,
       newspaper: 1,
     },
   };
@@ -152,13 +239,10 @@ export function getActiveTaskCoord(task: AssignedTask): {
   return { x: task.x, z: task.z, roomName: task.roomName, label: task.title, stage: 'single' };
 }
 
-export function getActiveRolesForMode(modeId: GameModeId): {
-  wolf: 'saboteur' | 'prankster';
-  specials: Array<'seer' | 'monitor' | 'newspaper'>;
+export function getActiveRolesForMode(_modeId?: GameModeId): {
+  wolf: 'prankster';
+  specials: Array<'seer' | 'newspaper'>;
 } {
-  if (modeId === 'night_class') {
-    return { wolf: 'saboteur', specials: ['seer', 'monitor'] };
-  }
   return { wolf: 'prankster', specials: ['seer', 'newspaper'] };
 }
 
@@ -200,7 +284,7 @@ export function clampRoleCount(
   const maxForWolf = Math.max(1, Math.floor((rules.maxPlayers - 1) / 2));
   const maxForSpecial = Math.max(2, Math.floor(rules.maxPlayers / 4));
   const clamped =
-    key === 'saboteur' || key === 'prankster'
+    key === 'prankster'
       ? Math.max(1, Math.min(maxForWolf, nextVal))
       : Math.max(0, Math.min(maxForSpecial, nextVal));
   return {
@@ -289,20 +373,24 @@ export function resolveCircleAABB(
   z: number,
   radius: number,
   box: AABB
-): { x: number; z: number; collided: boolean } {
+): { x: number; z: number; nx: number; nz: number; collided: boolean } {
   const closestX = Math.max(box.minX, Math.min(x, box.maxX));
   const closestZ = Math.max(box.minZ, Math.min(z, box.maxZ));
   const dx = x - closestX;
   const dz = z - closestZ;
   const distSq = dx * dx + dz * dz;
-  if (distSq >= radius * radius) return { x, z, collided: false };
+  if (distSq >= radius * radius) return { x, z, nx: 0, nz: 0, collided: false };
 
   if (distSq > 1e-6) {
     const dist = Math.sqrt(distSq);
+    const nx = dx / dist;
+    const nz = dz / dist;
     const overlap = radius - dist;
     return {
-      x: x + (dx / dist) * overlap,
-      z: z + (dz / dist) * overlap,
+      x: x + nx * overlap,
+      z: z + nz * overlap,
+      nx,
+      nz,
       collided: true,
     };
   }
@@ -313,10 +401,10 @@ export function resolveCircleAABB(
   const top = Math.abs(z - box.minZ);
   const bottom = Math.abs(box.maxZ - z);
   const minPen = Math.min(left, right, top, bottom);
-  if (minPen === left) return { x: box.minX - radius, z, collided: true };
-  if (minPen === right) return { x: box.maxX + radius, z, collided: true };
-  if (minPen === top) return { x, z: box.minZ - radius, collided: true };
-  return { x, z: box.maxZ + radius, collided: true };
+  if (minPen === left) return { x: box.minX - radius, z, nx: -1, nz: 0, collided: true };
+  if (minPen === right) return { x: box.maxX + radius, z, nx: 1, nz: 0, collided: true };
+  if (minPen === top) return { x, z: box.minZ - radius, nx: 0, nz: -1, collided: true };
+  return { x, z: box.maxZ + radius, nx: 0, nz: 1, collided: true };
 }
 
 export function moveWithCollisions(
@@ -328,7 +416,7 @@ export function moveWithCollisions(
 ): { x: number; z: number } {
   let nx = Math.max(bounds.minX + radius, Math.min(bounds.maxX - radius, x));
   let nz = Math.max(bounds.minZ + radius, Math.min(bounds.maxZ - radius, z));
-  for (let pass = 0; pass < 2; pass++) {
+  for (let pass = 0; pass < 3; pass++) {
     for (const b of colliders) {
       const r = resolveCircleAABB(nx, nz, radius, b);
       if (r.collided) {
@@ -340,6 +428,68 @@ export function moveWithCollisions(
   nx = Math.max(bounds.minX + radius, Math.min(bounds.maxX - radius, nx));
   nz = Math.max(bounds.minZ + radius, Math.min(bounds.maxZ - radius, nz));
   return { x: nx, z: nz };
+}
+
+/**
+ * Push-out sliding collision resolution for smooth velocity-based movement.
+ * Projects out only the inward velocity component along each collided wall normal
+ * so hitting a wall diagonally preserves tangent sliding speed without snagging.
+ */
+export function stepSlidingCollision(
+  x: number,
+  z: number,
+  vx: number,
+  vz: number,
+  dt: number,
+  radius: number,
+  colliders: AABB[],
+  bounds: { minX: number; maxX: number; minZ: number; maxZ: number }
+): { x: number; z: number; vx: number; vz: number; bumpDist: number } {
+  const targetX = x + vx * dt;
+  const targetZ = z + vz * dt;
+  let px = targetX;
+  let pz = targetZ;
+  let rvx = vx;
+  let rvz = vz;
+
+  for (let pass = 0; pass < 3; pass++) {
+    for (const b of colliders) {
+      const r = resolveCircleAABB(px, pz, radius, b);
+      if (r.collided) {
+        px = r.x;
+        pz = r.z;
+        const vn = rvx * r.nx + rvz * r.nz;
+        if (vn < 0) {
+          rvx -= vn * r.nx;
+          rvz -= vn * r.nz;
+        }
+      }
+    }
+  }
+
+  // Clamp world bounds and slide along boundary edges cleanly
+  if (px < bounds.minX + radius) {
+    px = bounds.minX + radius;
+    if (rvx < 0) rvx = 0;
+  } else if (px > bounds.maxX - radius) {
+    px = bounds.maxX - radius;
+    if (rvx > 0) rvx = 0;
+  }
+  if (pz < bounds.minZ + radius) {
+    pz = bounds.minZ + radius;
+    if (rvz < 0) rvz = 0;
+  } else if (pz > bounds.maxZ - radius) {
+    pz = bounds.maxZ - radius;
+    if (rvz > 0) rvz = 0;
+  }
+
+  return {
+    x: px,
+    z: pz,
+    vx: rvx,
+    vz: rvz,
+    bumpDist: Math.hypot(px - targetX, pz - targetZ),
+  };
 }
 
 /** Slab ray-AABB intersection distance in 2D XZ (for smooth third-person camera pull-in). */
@@ -394,7 +544,7 @@ export function checkWinCondition(params: {
   const aliveStudents = params.players.filter((p) => p.alive && !isWolfRole(p.role)).length;
 
   if (aliveWolves === 0) {
-    return { winner: 'students', reason: '妨害者・イタズラ屋を全員見つけ出しました！' };
+    return { winner: 'students', reason: 'イタズラ屋を全員見つけ出しました！' };
   }
   if (params.taskTotal > 0 && params.taskDone >= params.taskTotal) {
     return { winner: 'students', reason: '学校中のタスクをすべて完了しました！' };

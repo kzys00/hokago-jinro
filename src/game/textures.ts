@@ -376,12 +376,11 @@ export function renderLobbyBlackboard(
   drawOption('特別教室棟', 345, 128, rules.mapId === 'special');
   drawOption('校庭', 515, 128, rules.mapId === 'schoolyard');
 
-  // Mode
+  // Mode (unified single mode)
   ctx.fillStyle = 'rgba(241,239,234,0.68)';
   ctx.font = '600 22px "Zen Kaku Gothic New", sans-serif';
   ctx.fillText('② モード', 48, 188);
-  drawOption('夜だけキル（通常授業）', 180, 188, rules.modeId === 'night_class');
-  drawOption('いつでもキル（文化祭）', 480, 188, rules.modeId === 'festival_realtime');
+  drawOption('いつでもキル（文化祭モード）', 180, 188, true);
 
   // Players & tasks
   ctx.fillStyle = 'rgba(241,239,234,0.68)';
@@ -421,11 +420,7 @@ export function renderLobbyBlackboard(
   ctx.fillStyle = 'rgba(241,239,234,0.62)';
   ctx.font = '500 20px "Klee One", "Zen Kaku Gothic New", sans-serif';
   ctx.fillText(`集合・会議場所：${mapInfo.meetingRoomName}`, 48, 382);
-  ctx.fillText(
-    `脱落ルール：${rules.modeId === 'night_class' ? '居残り' : '反省文100枚'}`,
-    48,
-    420
-  );
+  ctx.fillText('脱落ルール：反省文100枚', 48, 420);
 
   // Countdown badge or Decide stamp
   if (countdown !== null) {

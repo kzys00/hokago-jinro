@@ -1,8 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Crown, Crosshair, Eye } from 'lucide-react';
+import { Crown, Eye } from 'lucide-react';
 import {
   ActiveSabotage,
-  AppScreen,
   AssignedTask,
   CarryStage,
   CarryTaskKind,
@@ -52,14 +51,13 @@ import { PeerNetwork } from './game/network';
 import { schoolAudio } from './game/audio';
 import { TitleScreen } from './components/TitleScreen';
 import { LobbyHUD } from './components/LobbyHUD';
-import { GameHUD, NightActionOverlay } from './components/GameHUD';
+import { GameHUD } from './components/GameHUD';
 import { TaskModal } from './components/TaskModal';
 import { MeetingModal } from './components/MeetingModal';
 import { ResultModal } from './components/ResultModal';
 import { SettingsModal, DebugActions } from './components/SettingsModal';
 import { VirtualJoystick } from './components/VirtualJoystick';
 import { RoleRevealOverlay } from './components/RoleRevealOverlay';
-import { MorningHRCard } from './components/MorningHRCard';
 
 const MAX_CHAT = 50;
 
@@ -70,10 +68,8 @@ function makeInitialState(): PublicSyncState {
     rules: defaultRules(),
     players: [],
     countdown: null,
-    phaseLabel: '休み時間',
-    isNight: false,
+    phaseLabel: '文化祭・自由行動',
     dayNumber: 1,
-    phaseTimer: 60,
     taskProgressDone: 0,
     taskProgressTotal: 0,
     victims: [],
@@ -119,11 +115,6 @@ export default function App() {
   const [allPhotos, setAllPhotos] = useState<PhotoEvidence[]>([]);
   const [seerReports, setSeerReports] = useState<SeerReport[]>([]);
   const [roleReveal, setRoleReveal] = useState<RoleRevealInfo | null>(null);
-  const [morningHR, setMorningHR] = useState<{
-    dayNumber: number;
-    summary: string;
-    highlight: 'victim' | 'saved' | 'none';
-  } | null>(null);
   const [sabMenuSignal, setSabMenuSignal] = useState(0);
 
   const [editingBoard, setEditingBoard] = useState(false);
@@ -135,15 +126,12 @@ export default function App() {
   const [flashWhite, setFlashWhite] = useState(false);
 
   const [localPos, setLocalPos] = useState({ x: 0, z: 3.9, roomName: '2年B組（放課後）' });
-  const [pointerLocked, setPointerLocked] = useState(false);
   const [faceViewActive, setFaceViewActive] = useState(false);
   const [labels, setLabels] = useState<LabelProjection[]>([]);
   const [killCooldown, setKillCooldown] = useState(0);
   const [roleCooldown, setRoleCooldown] = useState(0);
   const [sabotageCooldown, setSabotageCooldown] = useState(0);
-  const [nightSubmitted, setNightSubmitted] = useState(false);
   const [debugVisualize, setDebugVisualize] = useState(false);
-  const [myLastProtectedId, setMyLastProtectedId] = useState<string | null>(null);
   const [fullMapOpen, setFullMapOpen] = useState(false);
   const [carryShock, setCarryShock] = useState(0);
 
@@ -172,22 +160,17 @@ export default function App() {
   const allTasksRef = useRef<Record<string, AssignedTask[]>>({});
   const witnessesRef = useRef<WitnessEvent[]>([]);
   const killsByPlayerRef = useRef<Record<string, number>>({});
-  const protectsByPlayerRef = useRef<Record<string, number>>({});
   const botMotionsRef = useRef<Record<string, BotMotionState>>({});
   const debugBotPathsRef = useRef<DebugBotPath[]>([]);
-  const lastProtectedByActorRef = useRef<Record<string, string>>({});
   const botKillCdRef = useRef<Record<string, number>>({});
-  const nightActionsRef = useRef<Record<string, { action: string; targetId?: string }>>({});
   const countdownTimerRef = useRef<number | null>(null);
   const roleRevealTimerRef = useRef<number | null>(null);
-  const morningTimerRef = useRef<number | null>(null);
-  const lastBreakBeepRef = useRef<number>(999);
   const toastSeqRef = useRef(1);
 
   // Detect touch device (PC must NEVER show virtual joystick!)
   const isTouchDevice = useMemo(() => {
     if (typeof window === 'undefined') return false;
-    return window.matchMedia('(pointer: coarse)').matches && 'ontouchstart' in window;
+    return window.matchMedia('(pointer: coarse)').matches;
   }, []);
 
   // Sync audio settings
@@ -321,21 +304,18 @@ export default function App() {
           tasksCompleted: p.tasksCompleted,
           tasksTotal: p.tasksTotal,
           kills: killsByPlayerRef.current[p.id] ?? 0,
-          protects: protectsByPlayerRef.current[p.id] ?? 0,
           isBot: p.isBot,
         })),
         photos: allPhotos.length > 0 ? allPhotos : stateSnapshot.meeting?.submittedPhotos ?? [],
       };
       schoolAudio.playResultFanfare(outcome.winner === 'students');
       setRoleReveal(null);
-      setMorningHR(null);
       commitState((prev) => ({
         ...prev,
         screen: 'gameover',
         result,
         sabotage: null,
         meeting: null,
-        isNight: false,
         countdown: null,
       }));
       return true;
@@ -367,13 +347,9 @@ export default function App() {
     rolesRef.current = assigned;
     witnessesRef.current = [];
     killsByPlayerRef.current = {};
-    protectsByPlayerRef.current = {};
     botMotionsRef.current = {};
     debugBotPathsRef.current = [];
-    lastProtectedByActorRef.current = {};
     botKillCdRef.current = {};
-    nightActionsRef.current = {};
-    lastBreakBeepRef.current = 999;
 
     const tasksByPlayer: Record<string, AssignedTask[]> = {};
     let totalTasks = 0;
@@ -421,12 +397,9 @@ export default function App() {
     setSeerReports([]);
     setEditingBoard(false);
     setActiveTask(null);
-    setMorningHR(null);
-    setKillCooldown(prev.rules.modeId === 'festival_realtime' ? 12 : 0);
+    setKillCooldown(12);
     setRoleCooldown(4);
     setSabotageCooldown(10);
-    setNightSubmitted(false);
-    setMyLastProtectedId(null);
 
     // Show 3.5-second Role Reveal cut-in
     setRoleReveal({ role: localR, allyNames: localAllyNames });
@@ -463,11 +436,9 @@ export default function App() {
       sabotage: null,
       meeting: null,
       result: null,
-      isNight: false,
       dayNumber: 1,
       emergencyUsesLeft: 2,
-      phaseLabel: cur.rules.modeId === 'night_class' ? '休み時間（昼）' : '文化祭・自由行動',
-      phaseTimer: 180,
+      phaseLabel: '文化祭・自由行動',
       taskProgressDone: 0,
       taskProgressTotal: totalTasks,
       chat: [
@@ -475,10 +446,7 @@ export default function App() {
           id: `sys_${Date.now()}`,
           senderId: 'system',
           senderName: 'システム',
-          text:
-            cur.rules.modeId === 'night_class'
-              ? '通常授業モード開始！昼のうちにタスクを進め、夜の授業に備えましょう。'
-              : '文化祭モード開始！いつでもイタズラに気をつけてタスクを完了させましょう。',
+          text: '文化祭モード開始！いつでもイタズラ（反省文100枚）に気をつけてタスクを完了させましょう。',
           timestamp: Date.now(),
           system: true,
         },
@@ -488,19 +456,17 @@ export default function App() {
 
   const startMeetingHost = useCallback(
     (
-      reason: 'emergency' | 'report' | 'morning_hr',
+      reason: 'emergency' | 'report',
       callerName: string,
-      opts?: { victimId?: string; victimName?: string; victimRoom?: string; morningSummary?: string; morningHighlight?: 'victim' | 'saved' | 'none' }
+      opts?: { victimId?: string; victimName?: string; victimRoom?: string }
     ) => {
       if (syncRef.current.screen === 'meeting' || syncRef.current.screen === 'gameover') return;
       schoolAudio.playEmergencyBell();
       setActiveTask(null);
-      setMorningHR(null);
 
       commitState((prev) => ({
         ...prev,
         screen: 'meeting',
-        isNight: false,
         sabotage: null,
         victims: prev.victims.map((v) =>
           v.id === opts?.victimId || reason === 'emergency' ? { ...v, reported: true } : v
@@ -520,8 +486,6 @@ export default function App() {
           showRoleOnEject: true,
           tie: false,
           submittedPhotos: [],
-          morningSummary: opts?.morningSummary,
-          morningHighlight: opts?.morningHighlight,
         },
       }));
 
@@ -743,106 +707,6 @@ export default function App() {
     [commitState]
   );
 
-  const resolveNightHost = useCallback(() => {
-    const cur = syncRef.current;
-    const actions = { ...nightActionsRef.current };
-    nightActionsRef.current = {};
-
-    // Bot night actions (with consecutive-protect rule for monitor)
-    for (const p of cur.players) {
-      if (!p.isBot || !p.alive) continue;
-      const r = rolesRef.current[p.id];
-      const others = cur.players.filter((x) => x.alive && x.id !== p.id);
-      if (others.length === 0) continue;
-      if (r === 'saboteur') {
-        const targets = others.filter((x) => !isWolfRole(rolesRef.current[x.id]));
-        const t = targets[Math.floor(Math.random() * targets.length)] ?? others[0];
-        actions[p.id] = { action: 'kill', targetId: t.id };
-      } else if (r === 'monitor') {
-        const prevProt = lastProtectedByActorRef.current[p.id];
-        const valid = others.filter((x) => x.id !== prevProt);
-        const pool = valid.length > 0 ? valid : others;
-        const t = pool[Math.floor(Math.random() * pool.length)];
-        actions[p.id] = { action: 'protect', targetId: t.id };
-      }
-    }
-
-    const protectedMap = new Map<string, string>(); // targetId -> protectorId
-    for (const [actorId, act] of Object.entries(actions)) {
-      if (act.action === 'protect' && act.targetId) {
-        protectedMap.set(act.targetId, actorId);
-        lastProtectedByActorRef.current[actorId] = act.targetId;
-        if (actorId === myIdRef.current) setMyLastProtectedId(act.targetId);
-      }
-    }
-
-    let victimName: string | undefined;
-    let victimId: string | undefined;
-    let savedByProtect = false;
-
-    for (const [actorId, act] of Object.entries(actions)) {
-      if (act.action === 'seer' && act.targetId) {
-        const target = cur.players.find((p) => p.id === act.targetId);
-        if (target) {
-          const rep: SeerReport = {
-            targetId: target.id,
-            targetName: target.name,
-            isWolf: isWolfRole(rolesRef.current[target.id]),
-            dayOrPhase: `${cur.dayNumber}日目 夜`,
-          };
-          if (actorId === myIdRef.current) setSeerReports((prev) => [...prev, rep]);
-          else netRef.current?.sendToClient(actorId, { type: 'seer_result', report: rep });
-        }
-      }
-      if (act.action === 'kill' && act.targetId) {
-        if (protectedMap.has(act.targetId)) {
-          savedByProtect = true;
-          const protectorId = protectedMap.get(act.targetId)!;
-          protectsByPlayerRef.current[protectorId] =
-            (protectsByPlayerRef.current[protectorId] ?? 0) + 1;
-          schoolAudio.playProtectSuccess();
-        } else {
-          const target = cur.players.find((p) => p.id === act.targetId && p.alive);
-          if (target) {
-            victimId = target.id;
-            victimName = target.name;
-            killsByPlayerRef.current[actorId] = (killsByPlayerRef.current[actorId] ?? 0) + 1;
-          }
-        }
-      }
-    }
-
-    const highlight: 'victim' | 'saved' | 'none' = victimId
-      ? 'victim'
-      : savedByProtect
-      ? 'saved'
-      : 'none';
-    const summary = victimId && victimName
-      ? `今朝のHR：${victimName} が「居残り」になっていました...`
-      : savedByProtect
-      ? '昨夜は指摘者の護衛が成功し、誰も居残りになりませんでした！'
-      : '昨夜は誰も居残りになりませんでした。';
-
-    if (victimId) {
-      commitState((prev) => ({
-        ...prev,
-        players: prev.players.map((p) => (p.id === victimId ? { ...p, alive: false } : p)),
-      }));
-    }
-
-    // Show 3.2-second Morning HR chalkboard card before opening meeting
-    setMorningHR({ dayNumber: cur.dayNumber + 1, summary, highlight });
-    if (morningTimerRef.current !== null) window.clearTimeout(morningTimerRef.current);
-    morningTimerRef.current = window.setTimeout(() => {
-      setMorningHR(null);
-      morningTimerRef.current = null;
-      if (finalizeGameIfWon(syncRef.current)) return;
-      startMeetingHost('morning_hr', '担任アナウンス', {
-        morningSummary: summary,
-        morningHighlight: highlight,
-      });
-    }, 3200);
-  }, [commitState, finalizeGameIfWon, startMeetingHost]);
 
   // ---------- PeerJS Message Handlers ----------
   const handleHostMessage = useCallback(
@@ -956,8 +820,6 @@ export default function App() {
               }
             : prev
         );
-      } else if (msg.type === 'night_submit') {
-        nightActionsRef.current[peerId] = { action: msg.action, targetId: msg.targetId };
       }
     },
     [commitState, completeTaskHost, fixSabotageHost, performKillHost, pushChat, startMeetingHost, triggerSabotageHost]
@@ -1042,32 +904,6 @@ export default function App() {
           }
         }
 
-        // Day -> Night transition in `night_class` mode (3-minute break 03:00 -> 00:00!)
-        let nextTimer = cur.phaseTimer;
-        if (cur.rules.modeId === 'night_class') {
-          nextTimer = Math.max(0, cur.phaseTimer - 0.5);
-          const ceilSec = Math.ceil(nextTimer);
-          if (ceilSec <= 10 && ceilSec >= 1 && ceilSec !== lastBreakBeepRef.current) {
-            lastBreakBeepRef.current = ceilSec;
-            schoolAudio.playCountdownTick(false);
-          }
-          if (nextTimer <= 0) {
-            schoolAudio.playSchoolChime(false);
-            lastBreakBeepRef.current = 999;
-            setNightSubmitted(false);
-            nightActionsRef.current = {};
-            commitState((prev) => ({
-              ...prev,
-              screen: 'night',
-              isNight: true,
-              phaseLabel: '授業時間（夜）',
-              phaseTimer: 40,
-              sabotage: null,
-            }));
-            return;
-          }
-        }
-
         // Smooth BFS Steering AI for all NPC bots (uses formal emergency button + wall colliders!)
         const activeColliders = getMapAllColliders(map, nextSab?.lockedDoorIds ?? []);
         const actorPosList = cur.players.filter((x) => x.alive).map((x) => ({ id: x.id, x: x.x, z: x.z }));
@@ -1128,25 +964,23 @@ export default function App() {
         });
         debugBotPathsRef.current = nextDebugPaths;
 
-        // AI wolf kill attempt in `festival_realtime` ONLY (never during `night_class` break!)
-        if (cur.rules.modeId === 'festival_realtime') {
-          for (const b of nextPlayers) {
-            if (!b.isBot || !b.alive || !isWolfRole(rolesRef.current[b.id])) continue;
-            const cd = (botKillCdRef.current[b.id] ?? 18) - 0.5;
-            botKillCdRef.current[b.id] = cd;
-            if (cd <= 0) {
-              const victim = nextPlayers.find(
-                (t) =>
-                  t.alive &&
-                  t.id !== b.id &&
-                  !isWolfRole(rolesRef.current[t.id]) &&
-                  Math.hypot(t.x - b.x, t.z - b.z) < 2.6
-              );
-              if (victim) {
-                botKillCdRef.current[b.id] = 24;
-                performKillHost(b.id, victim.id);
-                return;
-              }
+        // AI wolf kill attempt (unified realtime mode)
+        for (const b of nextPlayers) {
+          if (!b.isBot || !b.alive || !isWolfRole(rolesRef.current[b.id])) continue;
+          const cd = (botKillCdRef.current[b.id] ?? 18) - 0.5;
+          botKillCdRef.current[b.id] = cd;
+          if (cd <= 0) {
+            const victim = nextPlayers.find(
+              (t) =>
+                t.alive &&
+                t.id !== b.id &&
+                !isWolfRole(rolesRef.current[t.id]) &&
+                Math.hypot(t.x - b.x, t.z - b.z) < 2.6
+            );
+            if (victim) {
+              botKillCdRef.current[b.id] = 24;
+              performKillHost(b.id, victim.id);
+              return;
             }
           }
         }
@@ -1155,26 +989,7 @@ export default function App() {
           ...prev,
           players: nextPlayers,
           sabotage: nextSab,
-          phaseTimer: nextTimer,
         }));
-      }
-
-      // Night timer — auto-advances early once all alive human role actors submit!
-      if (cur.screen === 'night') {
-        const nextT = cur.phaseTimer - 0.5;
-        const aliveHumanRoleActors = cur.players.filter((p) => {
-          if (!p.alive || p.isBot) return false;
-          const r = rolesRef.current[p.id];
-          return r === 'saboteur' || r === 'seer' || r === 'monitor';
-        });
-        const allHumansSubmitted = aliveHumanRoleActors.every((p) =>
-          Boolean(nightActionsRef.current[p.id])
-        );
-        if (nextT <= 0 || allHumansSubmitted) {
-          resolveNightHost();
-        } else {
-          commitState((prev) => ({ ...prev, phaseTimer: nextT }));
-        }
       }
 
       // Meeting timer & tally
@@ -1256,10 +1071,8 @@ export default function App() {
               ...prev,
               screen: 'playing',
               meeting: null,
-              isNight: false,
               dayNumber: prev.dayNumber + 1,
-              phaseLabel: prev.rules.modeId === 'night_class' ? '休み時間（昼）' : '文化祭・自由行動',
-              phaseTimer: 180,
+              phaseLabel: '文化祭・自由行動',
               players: prev.players.map((p, idx) => {
                 const a = Math.PI / 2 + (idx / Math.max(1, prev.players.length)) * Math.PI * 2;
                 return { ...p, x: map.spawnCenter.x + Math.cos(a) * 1.35, z: map.spawnCenter.z + Math.sin(a) * 1.35 };
@@ -1274,7 +1087,7 @@ export default function App() {
       }
     }, 500);
     return () => window.clearInterval(interval);
-  }, [commitState, finalizeGameIfWon, performKillHost, resolveNightHost]);
+  }, [commitState, finalizeGameIfWon, performKillHost]);
 
   // ---------- Lobby 10-second countdown ----------
   const stopCountdown = useCallback(() => {
@@ -1541,7 +1354,6 @@ export default function App() {
         myTasks: [],
         victims: [],
         sabotage: null,
-        isNight: false,
         editingBlackboard: false,
         cameraSensitivity: settings.cameraSensitivity,
         allowMovement: false,
@@ -1578,7 +1390,6 @@ export default function App() {
         },
         onLabelsUpdate: setLabels,
         onQuickAction: (k) => quickActionRef.current(k),
-        onPointerLockChange: setPointerLocked,
         onFaceViewChange: setFaceViewActive,
         onToggleFullMap: () => setFullMapOpen((v) => !v),
         onCarryBump: (intensity) => {
@@ -1605,15 +1416,14 @@ export default function App() {
       myTasks,
       victims: syncState.victims,
       sabotage: syncState.sabotage,
-      isNight: syncState.isNight,
       editingBlackboard: editingBoard,
       cameraSensitivity: settings.cameraSensitivity,
-      allowMovement: (syncState.screen === 'lobby' || syncState.screen === 'playing') && !activeTask && !settingsOpen && !roleReveal && !morningHR,
+      allowMovement: (syncState.screen === 'lobby' || syncState.screen === 'playing') && !activeTask && !settingsOpen && !roleReveal,
       isWolfLocal: isWolfRole(myRole),
       debugVisualize,
       debugBotPaths: debugVisualize ? debugBotPathsRef.current : undefined,
     });
-  }, [activeTask, debugVisualize, editingBoard, morningHR, myId, myRole, myTasks, roleReveal, settings.cameraSensitivity, settingsOpen, syncState]);
+  }, [activeTask, debugVisualize, editingBoard, myId, myRole, myTasks, roleReveal, settings.cameraSensitivity, settingsOpen, syncState]);
 
   // ---------- Entry Flows ----------
   const handlePlaySolo = useCallback(
@@ -1845,38 +1655,6 @@ export default function App() {
         startMeetingHost('emergency', localPlayer?.name ?? 'テスト');
       }
     },
-    onToggleDayNight: () => {
-      if (syncRef.current.screen === 'night') {
-        commitState((prev) => ({
-          ...prev,
-          screen: 'playing',
-          isNight: false,
-          phaseLabel: '休み時間（昼）',
-          phaseTimer: 180,
-        }));
-      } else {
-        setNightSubmitted(false);
-        nightActionsRef.current = {};
-        commitState((prev) => ({
-          ...prev,
-          screen: 'night',
-          isNight: true,
-          phaseLabel: '授業時間（夜）',
-          phaseTimer: 40,
-        }));
-      }
-    },
-    onJumpBreakTo5s: () => {
-      lastBreakBeepRef.current = 999;
-      commitState((prev) => ({
-        ...prev,
-        screen: 'playing',
-        isNight: false,
-        rules: { ...prev.rules, modeId: 'night_class' },
-        phaseLabel: '休み時間（昼）',
-        phaseTimer: 5,
-      }));
-    },
     onCompleteOneMyTask: () => {
       const nextTodo = myTasks.find((t) => !t.completed);
       if (nextTodo) completeTaskHost(myIdRef.current, nextTodo.spotId);
@@ -1951,7 +1729,6 @@ export default function App() {
           tasksCompleted: Math.min(cur.rules.taskCount, p.tasksCompleted + (i % 2 === 0 ? 2 : 1)),
           tasksTotal: cur.rules.taskCount,
           kills: i === 1 ? 1 : 0,
-          protects: i === 3 ? 1 : 0,
           isBot: p.isBot,
         })),
         photos: allPhotos,
@@ -2052,19 +1829,7 @@ export default function App() {
         <VirtualJoystick onChange={(x, y) => engineRef.current?.setJoystick(x, y)} />
       )}
 
-      {/* FPS Crosshair Dot (shown only when Pointer Locked in first-person view) */}
-      {(syncState.screen === 'lobby' || syncState.screen === 'playing') &&
-        pointerLocked &&
-        !faceViewActive &&
-        !editingBoard &&
-        !activeTask &&
-        !settingsOpen && (
-          <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-30 pointer-events-none">
-            <div className="h-1.5 w-1.5 rounded-full bg-[#f1efea]/90 ring-1 ring-black/45 shadow-sm" />
-          </div>
-        )}
-
-      {/* Compact FPS Controls & Front-Facing Inspection Toggle */}
+      {/* Compact Front-Facing Inspection Toggle (3rd-person camera is always active) */}
       {(syncState.screen === 'lobby' || syncState.screen === 'playing') &&
         !editingBoard &&
         !activeTask &&
@@ -2077,16 +1842,6 @@ export default function App() {
                 : 'top-4 right-16'
             }`}
           >
-            {syncState.screen === 'lobby' && !isTouchDevice && (
-              <button
-                type="button"
-                onClick={() => engineRef.current?.requestFpsLock()}
-                className="hud-panel hidden md:flex items-center gap-1.5 h-9 px-3 rounded-md text-[11px] font-bold text-[#f1efea]/90 hover:bg-[#232c3d] transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <Crosshair className="h-3.5 w-3.5 text-[#f5ce52]" />
-                {pointerLocked ? 'FPS操作中（Esc解除）' : 'クリックでFPS視点'}
-              </button>
-            )}
             <button
               type="button"
               data-testid="toggle-face-view"
@@ -2098,7 +1853,7 @@ export default function App() {
               }`}
             >
               <Eye className="h-3.5 w-3.5" />
-              {faceViewActive ? 'FPS視点に戻る (V)' : '正面確認 (V)'}
+              {faceViewActive ? '通常視点に戻る (V)' : '正面確認 (V)'}
             </button>
           </div>
         )}
@@ -2148,9 +1903,7 @@ export default function App() {
           taskProgressDone={syncState.taskProgressDone}
           taskProgressTotal={syncState.taskProgressTotal}
           phaseLabel={syncState.phaseLabel}
-          phaseTimer={syncState.phaseTimer}
           dayNumber={syncState.dayNumber}
-          isNight={syncState.isNight}
           sabotage={syncState.sabotage}
           victims={syncState.victims}
           nearbyTaskSpotId={nearbyTask?.spotId ?? null}
@@ -2188,26 +1941,6 @@ export default function App() {
         />
       )}
 
-      {syncState.screen === 'night' && (
-        <NightActionOverlay
-          myRole={myRole}
-          myAlive={myAlive}
-          players={syncState.players}
-          localPlayerId={myId}
-          allyIds={myAllies}
-          lastProtectedId={myLastProtectedId}
-          seerReports={seerReports}
-          remainingSec={syncState.phaseTimer}
-          submitted={nightSubmitted}
-          onSubmit={(action, targetId) => {
-            setNightSubmitted(true);
-            schoolAudio.playTap();
-            if (isHostRef.current) nightActionsRef.current[myIdRef.current] = { action, targetId };
-            else netRef.current?.sendToHost({ type: 'night_submit', action, targetId });
-          }}
-        />
-      )}
-
       {syncState.screen === 'meeting' && syncState.meeting && (
         <MeetingModal
           modeId={syncState.rules.modeId}
@@ -2231,7 +1964,6 @@ export default function App() {
           result={syncState.result}
           onReturnLobby={() => {
             setRoleReveal(null);
-            setMorningHR(null);
             commitState((prev) => ({
               ...prev,
               screen: 'lobby',
@@ -2239,7 +1971,6 @@ export default function App() {
               meeting: null,
               sabotage: null,
               victims: [],
-              isNight: false,
               players: prev.players.map((p) => ({ ...p, alive: true, tasksCompleted: 0 })),
             }));
           }}
@@ -2250,7 +1981,6 @@ export default function App() {
       {roleReveal && (
         <RoleRevealOverlay
           role={roleReveal.role}
-          modeId={syncState.rules.modeId}
           playerName={localPlayer?.name ?? 'あかね'}
           playerAppearance={localPlayer?.appearance}
           allyNames={roleReveal.allyNames}
@@ -2260,28 +1990,6 @@ export default function App() {
               roleRevealTimerRef.current = null;
             }
             setRoleReveal(null);
-          }}
-        />
-      )}
-
-      {morningHR && (
-        <MorningHRCard
-          dayNumber={morningHR.dayNumber}
-          summary={morningHR.summary}
-          highlight={morningHR.highlight}
-          onDismiss={() => {
-            if (morningTimerRef.current !== null) {
-              window.clearTimeout(morningTimerRef.current);
-              morningTimerRef.current = null;
-            }
-            const cur = morningHR;
-            setMorningHR(null);
-            if (!finalizeGameIfWon(syncRef.current)) {
-              startMeetingHost('morning_hr', '担任アナウンス', {
-                morningSummary: cur.summary,
-                morningHighlight: cur.highlight,
-              });
-            }
           }}
         />
       )}

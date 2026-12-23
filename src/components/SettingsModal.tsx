@@ -25,8 +25,6 @@ import {
 
 export interface DebugActions {
   onForceMeeting: () => void;
-  onToggleDayNight: () => void;
-  onJumpBreakTo5s: () => void;
   onCompleteOneMyTask: () => void;
   myTasks?: AssignedTask[];
   debugVisualize: boolean;
@@ -172,8 +170,8 @@ export const SettingsModal: React.FC<Props> = ({
 
           <div className="rounded bg-white/5 border border-white/10 p-3 text-xs space-y-1 text-[#f1efea]/80">
             <div className="font-bold text-[#f1efea] mb-1">操作説明</div>
-            <div>PC：WASD / 矢印 移動 · クリックでFPS視点 · Esc解除 · V正面確認 · M地図</div>
-            <div>キー：E タスク/復旧 / R 通報 / Q キル / F 妨害・緊急 / C 撮影</div>
+            <div>PC：WASD / 矢印 移動 · ドラッグ視点回転 · V正面確認 · M地図</div>
+            <div>キー：E タスク/復旧 / R 通報 / Q 反省文100枚 / F 妨害・緊急 / C 撮影</div>
             <div>スマホ：左下スティック移動 · 右画面スワイプ視点回転</div>
           </div>
 
@@ -204,10 +202,8 @@ export const SettingsModal: React.FC<Props> = ({
                     >
                       <option value="random">ランダム</option>
                       <option value="student">生徒</option>
-                      <option value="saboteur">妨害者</option>
                       <option value="prankster">イタズラ屋</option>
                       <option value="seer">占い師</option>
-                      <option value="monitor">指摘者</option>
                       <option value="newspaper">新聞部</option>
                     </select>
                   </div>
@@ -218,21 +214,6 @@ export const SettingsModal: React.FC<Props> = ({
                       className="rounded bg-white/10 hover:bg-white/20 px-2 py-1.5 text-[#f1efea] cursor-pointer"
                     >
                       今すぐ会議を開く
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => { debugActions.onToggleDayNight(); onClose(); }}
-                      className="rounded bg-white/10 hover:bg-white/20 px-2 py-1.5 text-[#f1efea] cursor-pointer"
-                    >
-                      昼 ↔ 夜を即切替
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="debug-break-5s"
-                      onClick={() => { debugActions.onJumpBreakTo5s(); onClose(); }}
-                      className="rounded bg-[#8a7033]/80 hover:bg-[#8a7033] px-2 py-1.5 text-[#f1efea] cursor-pointer"
-                    >
-                      休み時間残り5秒にする
                     </button>
                     <button
                       type="button"

@@ -11,7 +11,7 @@ import {
   Send,
   X,
 } from 'lucide-react';
-import { ChatMessage, GameModeId, LobbyRules, MapId, PlayerState, TaskDifficulty } from '../game/types';
+import { ChatMessage, LobbyRules, MapId, PlayerState, TaskDifficulty } from '../game/types';
 import {
   clampRoleCount,
   getActiveRolesForMode,
@@ -260,27 +260,12 @@ export const LobbyHUD: React.FC<Props> = ({
                 </div>
               </div>
 
-              {/* 2. Mode */}
+              {/* 2. Mode (Unified: いつでもキル（文化祭）) */}
               <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-5">
                 <span className="w-24 shrink-0 text-[#f1efea]/70 text-sm">モード</span>
-                <div className="flex flex-wrap gap-x-6 gap-y-2">
-                  {(
-                    [
-                      ['night_class', '夜だけキル（通常授業）'],
-                      ['festival_realtime', 'いつでもキル（文化祭）'],
-                    ] as [GameModeId, string][]
-                  ).map(([id, label]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => onUpdateRules({ ...rules, modeId: id })}
-                      className={`pb-1 text-left transition-colors cursor-pointer ${
-                        rules.modeId === id ? 'chalk-active font-semibold' : 'text-[#f1efea]/85 hover:text-[#f5ce52]'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="chalk-active font-semibold">いつでもキル（文化祭モード）</span>
+                  <span className="text-xs text-[#f1efea]/70">· 脱落ルール：反省文100枚</span>
                 </div>
               </div>
 

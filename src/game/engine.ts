@@ -13,7 +13,18 @@ import {
 } from './types';
 import { LOBBY_BOUNDS, LOBBY_COLLIDERS, MAPS, getRoomNameAt } from './maps';
 import { DEFAULT_EMERGENCY_RADIUS, getMapAllColliders, lerpAngle } from './ai';
-import { getActiveTaskCoord, moveWithCollisions } from './rules';
+import {
+  applyJoystickDeadzone,
+  clampDeltaTime,
+  expDamp,
+  expDampAlpha,
+  getActiveTaskCoord,
+  normalizeMoveInput,
+  rayAABBIntersection,
+  smoothCameraDistanceAsymmetric,
+  stepSlidingCollision,
+  stepVelocityInertia,
+} from './rules';
 import { createProceduralTextures, ProceduralTextureSet, renderLobbyBlackboard } from './textures';
 import {
   buildBasketballHoop,
@@ -54,7 +65,6 @@ export interface EngineRenderSnapshot {
   myTasks: AssignedTask[];
   victims: VictimBody[];
   sabotage: ActiveSabotage | null;
-  isNight: boolean;
   editingBlackboard: boolean;
   cameraSensitivity: number;
   allowMovement: boolean;
@@ -110,6 +120,13 @@ export class SchoolGameEngine {
   private curtains: THREE.Mesh[] = [];
   private dustPoints: THREE.Points | null = null;
   private sakuraPoints: THREE.Points | null = null;
+  // Pooled footstep dust puffs (zero per-frame GC allocations)
+  private footDustPoints: THREE.Points | null = null;
+  private footDustPos = new Float32Array(48 * 3);
+  private footDustVel = new Float32Array(48 * 3);
+  private footDustLife = new Float32Array(48);
+  private footDustCursor = 0;
+  private footDustEmitAccum = 0;
 
   // Dynamic maps & actors
   private currentEnvKey = '';
@@ -123,18 +140,31 @@ export class SchoolGameEngine {
   private sabotageMeshes: Map<string, THREE.Group> = new Map();
   private doorMeshes: Map<string, { group: THREE.Group; width: number }> = new Map();
 
-  // FPS Camera & Pointer Lock input
+  // Smooth Third-Person Camera with look-ahead, asymmetric wall collision & drag inertia
   private camYaw = 0; // 0 = looking along -Z (toward blackboard)
-  private camPitch = -0.05; // positive = up, negative = down
-  private pointerLocked = false;
+  private targetCamYaw = 0;
+  private camYawVel = 0;
+  private camPitch = -0.24; // gentle overhead angle for readable 3rd-person view
+  private targetCamPitch = -0.24;
+  private camPitchVel = 0;
+  private camDist = 4.2;
+  private camFocus = new THREE.Vector3(0, 1.32, 3.9);
+  private camWorldPos = new THREE.Vector3(0.5, 2.55, 5.1);
+  private pointerDragging = false;
+  private activePointerId: number | null = null;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
   private faceInspectMode = false;
   private touchDragging = false;
   private activeTouchId: number | null = null;
   private lastTouchX = 0;
   private lastTouchY = 0;
   private keys = new Set<string>();
-  private joyVec = { x: 0, y: 0 };
+  private joyRaw = { x: 0, y: 0 };
+  private joySmooth = { x: 0, y: 0 };
   private localPos = { x: 0, z: 3.9, yaw: Math.PI };
+  private localVel = { x: 0, z: 0 };
+  private localSpeed = 0;
   private bobPhase = 0;
   private footstepAccum = 0;
   private carryBumpCooldown = 0;
@@ -233,33 +263,32 @@ export class SchoolGameEngine {
     if (prevScreen !== next.screen) {
       this.faceInspectMode = false;
       this.callbacks.onFaceViewChange?.(false);
+      this.localVel.x = 0;
+      this.localVel.z = 0;
+      this.localSpeed = 0;
+      this.camYawVel = 0;
+      this.camPitchVel = 0;
       if (next.screen === 'lobby') {
         this.localPos = { x: 0, z: 3.9, yaw: Math.PI };
         this.camYaw = 0;
-        this.camPitch = -0.04;
+        this.targetCamYaw = 0;
+        this.camPitch = -0.22;
+        this.targetCamPitch = -0.22;
+        this.camDist = 3.9;
+        this.camFocus.set(0, 1.24, 3.9);
       } else if (next.screen === 'playing' && (prevScreen === 'lobby' || prevScreen === 'gameover')) {
         const map = MAPS[next.rules.mapId];
         const lp = next.players.find((p) => p.id === next.localPlayerId);
-        this.localPos = {
-          x: lp ? lp.x : map.spawnCenter.x,
-          z: lp ? lp.z : map.spawnCenter.z + 2,
-          yaw: Math.PI,
-        };
+        const sx = lp ? lp.x : map.spawnCenter.x;
+        const sz = lp ? lp.z : map.spawnCenter.z + 2;
+        this.localPos = { x: sx, z: sz, yaw: Math.PI };
         this.camYaw = 0;
-        this.camPitch = -0.04;
-      }
-    }
-
-    // Automatically release pointer lock when opening menus, modals, or blackboard
-    const canLockNow =
-      (next.screen === 'lobby' || next.screen === 'playing') &&
-      next.allowMovement &&
-      !next.editingBlackboard;
-    if (!canLockNow && document.pointerLockElement === this.renderer.domElement) {
-      try {
-        document.exitPointerLock?.();
-      } catch {
-        // Ignore browser refusal
+        this.targetCamYaw = 0;
+        this.camPitch = -0.18;
+        this.targetCamPitch = -0.18;
+        this.camDist = 4.65;
+        this.camFocus.set(sx + 0.42, 1.32, sz);
+        this.camWorldPos.set(sx + 0.42, 2.05, sz + 2.2);
       }
     }
 
@@ -278,35 +307,24 @@ export class SchoolGameEngine {
   }
 
   public requestFpsLock() {
-    if (
-      (this.snap.screen !== 'lobby' && this.snap.screen !== 'playing') ||
-      !this.snap.allowMovement ||
-      this.snap.editingBlackboard
-    ) {
-      return;
-    }
-    try {
-      const fn = this.renderer.domElement.requestPointerLock as (() => Promise<void> | void) | undefined;
-      const res = fn?.call(this.renderer.domElement);
-      if (res && typeof (res as Promise<void>).catch === 'function') {
-        (res as Promise<void>).catch(() => {
-          // Silently ignore iframe / headless rejections
-        });
-      }
-    } catch {
-      // Silently ignore pointer lock refusal
-    }
+    // Part 1 uses smooth inertial drag rotation for the third-person camera
+    // so rotation works seamlessly on both desktop browsers and touchscreens.
+    this.callbacks.onPointerLockChange?.(false);
   }
 
   public setJoystick(x: number, y: number) {
-    this.joyVec.x = x;
-    this.joyVec.y = y;
+    this.joyRaw.x = x;
+    this.joyRaw.y = y;
   }
 
   public setLocalPosition(x: number, z: number, yaw = 0) {
     this.localPos.x = x;
     this.localPos.z = z;
     this.localPos.yaw = yaw;
+    this.localVel.x = 0;
+    this.localVel.z = 0;
+    this.localSpeed = 0;
+    this.camFocus.set(x, 1.3, z);
   }
 
   public getLocalPosition() {
@@ -368,6 +386,8 @@ export class SchoolGameEngine {
     this.curtains = [];
     this.dustPoints = null;
     this.sakuraPoints = null;
+    this.footDustPoints = null;
+    this.footDustLife.fill(0);
     this.doorMeshes.clear();
 
     if (key === 'lobby') {
@@ -375,6 +395,8 @@ export class SchoolGameEngine {
     } else {
       this.buildGameMap(this.snap.rules.mapId);
     }
+    this.footDustPoints = this.createFootDustPool();
+    this.particlesGroup.add(this.footDustPoints);
     this.updateAtmosphere();
     this.updateBlackboardIfNeeded();
   }
@@ -1211,6 +1233,85 @@ export class SchoolGameEngine {
     return new THREE.Points(geo, mat);
   }
 
+  private createFootDustPool(): THREE.Points {
+    const count = this.footDustLife.length;
+    for (let i = 0; i < count; i++) {
+      this.footDustPos[i * 3] = 0;
+      this.footDustPos[i * 3 + 1] = -99;
+      this.footDustPos[i * 3 + 2] = 0;
+      this.footDustLife[i] = 0;
+    }
+    const geo = new THREE.BufferGeometry();
+    const attr = new THREE.BufferAttribute(this.footDustPos, 3);
+    attr.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute('position', attr);
+
+    // Soft radial puff sprite rendered on Canvas2D (zero external assets)
+    const c = document.createElement('canvas');
+    c.width = 64;
+    c.height = 64;
+    const ctx = c.getContext('2d')!;
+    const grad = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+    grad.addColorStop(0, 'rgba(244, 236, 220, 0.92)');
+    grad.addColorStop(0.55, 'rgba(222, 206, 184, 0.42)');
+    grad.addColorStop(1, 'rgba(222, 206, 184, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 64, 64);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+
+    const mat = new THREE.PointsMaterial({
+      map: tex,
+      size: 0.36,
+      transparent: true,
+      opacity: 0.52,
+      depthWrite: false,
+      color: this.currentEnvKey !== 'lobby' && MAPS[this.snap.rules.mapId].outdoor ? 0xe6d2b5 : 0xefe7d8,
+    });
+    const pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false;
+    return pts;
+  }
+
+  private emitFootDust(x: number, z: number, speedRatio: number) {
+    const idx = this.footDustCursor;
+    this.footDustCursor = (this.footDustCursor + 1) % this.footDustLife.length;
+    const angle = Math.random() * Math.PI * 2;
+    const spread = 0.08 + Math.random() * 0.14;
+    this.footDustPos[idx * 3] = x + Math.cos(angle) * spread;
+    this.footDustPos[idx * 3 + 1] = 0.08 + Math.random() * 0.06;
+    this.footDustPos[idx * 3 + 2] = z + Math.sin(angle) * spread;
+    this.footDustVel[idx * 3] = (Math.random() - 0.5) * 0.42 * speedRatio;
+    this.footDustVel[idx * 3 + 1] = 0.32 + Math.random() * 0.25;
+    this.footDustVel[idx * 3 + 2] = (Math.random() - 0.5) * 0.42 * speedRatio;
+    this.footDustLife[idx] = 0.38 + Math.random() * 0.22;
+  }
+
+  private updateFootDust(dt: number) {
+    if (!this.footDustPoints) return;
+    const attr = this.footDustPoints.geometry.getAttribute('position') as THREE.BufferAttribute;
+    const drag = Math.exp(-3.4 * dt);
+    let dirty = false;
+    for (let i = 0; i < this.footDustLife.length; i++) {
+      const life = this.footDustLife[i];
+      if (life <= 0) continue;
+      dirty = true;
+      const nextLife = life - dt;
+      this.footDustLife[i] = nextLife;
+      if (nextLife <= 0) {
+        this.footDustPos[i * 3 + 1] = -99;
+      } else {
+        this.footDustVel[i * 3] *= drag;
+        this.footDustVel[i * 3 + 1] = this.footDustVel[i * 3 + 1] * drag - 0.18 * dt;
+        this.footDustVel[i * 3 + 2] *= drag;
+        this.footDustPos[i * 3] += this.footDustVel[i * 3] * dt;
+        this.footDustPos[i * 3 + 1] = Math.max(0.03, this.footDustPos[i * 3 + 1] + this.footDustVel[i * 3 + 1] * dt);
+        this.footDustPos[i * 3 + 2] += this.footDustVel[i * 3 + 2] * dt;
+      }
+    }
+    if (dirty) attr.needsUpdate = true;
+  }
+
   private updateBlackboardIfNeeded() {
     if (this.currentEnvKey !== 'lobby') return;
     const sig = JSON.stringify({
@@ -1230,20 +1331,15 @@ export class SchoolGameEngine {
   }
 
   private updateAtmosphere() {
-    const isNightOrBlackout =
-      this.snap.isNight || this.snap.sabotage?.type === 'blackout';
+    const isBlackout = this.snap.sabotage?.type === 'blackout';
     const isChalkFog = this.snap.sabotage?.type === 'chalk_fog';
     const map = MAPS[this.snap.rules.mapId];
-    const outdoorDay = this.currentEnvKey !== 'lobby' && map.outdoor && !isNightOrBlackout;
+    const outdoorDay = this.currentEnvKey !== 'lobby' && map.outdoor && !isBlackout;
 
-    if (isNightOrBlackout) {
-      const isBlackout = this.snap.sabotage?.type === 'blackout';
-      const wolfBoost = Boolean(isBlackout && this.snap.isWolfLocal);
+    if (isBlackout) {
+      const wolfBoost = Boolean(this.snap.isWolfLocal);
       this.scene.background = new THREE.Color(0x141a28);
-      this.scene.fog = new THREE.FogExp2(
-        0x141a28,
-        isBlackout ? (wolfBoost ? 0.032 : 0.078) : 0.042
-      );
+      this.scene.fog = new THREE.FogExp2(0x141a28, wolfBoost ? 0.032 : 0.078);
       this.hemiLight.color.setHex(0x4b5c82);
       this.hemiLight.groundColor.setHex(0x1a1d28);
       this.hemiLight.intensity = wolfBoost ? 0.56 : 0.34;
@@ -1324,14 +1420,11 @@ export class SchoolGameEngine {
         this.actors.set(p.id, entry);
       }
 
-      // Visibility: hide local rig in FPS mode so camera never sits inside hair/head;
-      // show local rig during face inspection (V key) or blackboard writing!
+      // Third-person view: local character body is always visible & grounded!
       const isLocal = p.id === this.snap.localPlayerId;
       const isGhost = !p.alive;
-      const showLocalBody = this.faceInspectMode || this.snap.editingBlackboard;
       entry.rig.root.visible =
         this.snap.screen !== 'title' &&
-        (!isLocal || showLocalBody) &&
         (!isGhost || !localIsAlive || isLocal);
       entry.rig.setGhost(isGhost);
       entry.rig.setCarrying(isGhost ? null : (p.carryingVisualId ?? null));
@@ -1347,7 +1440,7 @@ export class SchoolGameEngine {
   }
 
   private syncDynamicMarkers() {
-    const showInGame = this.snap.screen === 'playing' || this.snap.screen === 'meeting' || this.snap.screen === 'night';
+    const showInGame = this.snap.screen === 'playing' || this.snap.screen === 'meeting';
     const activeMap = new Map<string, { x: number; z: number; color: number; stageKey: string }>();
     if (showInGame) {
       for (const t of this.snap.myTasks) {
@@ -1557,65 +1650,124 @@ export class SchoolGameEngine {
 
     if (this.carryBumpCooldown > 0) this.carryBumpCooldown = Math.max(0, this.carryBumpCooldown - dt);
 
-    // Local player movement
-    let moving = false;
+    // Local player movement: exponential inertia + normalized diagonal + deadzone + sliding AABB collision
     const localPlayer = this.snap.players.find((p) => p.id === this.snap.localPlayerId);
     const localCarryId = localPlayer?.alive ? (localPlayer.carryingVisualId ?? null) : null;
+    const maxSpeed = localCarryId ? 5.6 * 0.92 : 5.6;
+
+    // Smooth raw virtual joystick input with 0.12 deadzone to suppress thumb jitter
+    const dz = applyJoystickDeadzone(this.joyRaw.x, this.joyRaw.y);
+    const joyAlpha = expDampAlpha(18, dt);
+    this.joySmooth.x += (dz.x - this.joySmooth.x) * joyAlpha;
+    this.joySmooth.y += (dz.y - this.joySmooth.y) * joyAlpha;
+    if (Math.hypot(this.joySmooth.x, this.joySmooth.y) < 0.005) {
+      this.joySmooth.x = 0;
+      this.joySmooth.y = 0;
+    }
+
+    let dirX = 0;
+    let dirZ = 0;
     if (this.snap.allowMovement && !this.snap.editingBlackboard) {
-      let ix = this.joyVec.x;
-      let iy = this.joyVec.y;
+      let ix = this.joySmooth.x;
+      let iy = this.joySmooth.y;
       if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) ix -= 1;
       if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) ix += 1;
       if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) iy -= 1;
       if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) iy += 1;
 
-      const mag = Math.hypot(ix, iy);
-      if (mag > 0.05) {
-        moving = true;
-        ix /= Math.max(1, mag);
-        iy /= Math.max(1, mag);
-        const speed = localCarryId ? 5.6 * 0.92 : 5.6;
+      const norm = normalizeMoveInput(ix, iy);
+      if (norm.mag > 0.01) {
         const sinY = Math.sin(this.camYaw);
         const cosY = Math.cos(this.camYaw);
-        // Move relative to camera horizontal angle
-        const wx = ix * cosY + iy * sinY;
-        const wz = -ix * sinY + iy * cosY;
-
-        const nextX = this.localPos.x + wx * speed * dt;
-        const nextZ = this.localPos.z + wz * speed * dt;
-        const isGhost = localPlayer && !localPlayer.alive && this.snap.screen === 'playing';
-
-        if (isGhost) {
-          const { bounds } = this.getActiveColliders();
-          this.localPos.x = Math.max(bounds.minX + 0.5, Math.min(bounds.maxX - 0.5, nextX));
-          this.localPos.z = Math.max(bounds.minZ + 0.5, Math.min(bounds.maxZ - 0.5, nextZ));
-        } else {
-          const { colliders, bounds } = this.getActiveColliders();
-          const res = moveWithCollisions(nextX, nextZ, 0.42, colliders, bounds);
-          const bumpDist = Math.hypot(res.x - nextX, res.z - nextZ);
-          if (
-            bumpDist > 0.045 &&
-            this.carryBumpCooldown <= 0 &&
-            (localCarryId === 'reagents' || localCarryId === 'tray')
-          ) {
-            this.carryBumpCooldown = 0.65;
-            this.callbacks.onCarryBump?.(Math.min(1, bumpDist * 8));
-          }
-          this.localPos.x = res.x;
-          this.localPos.z = res.z;
-        }
-        this.bobPhase += dt * 11.5;
-
-        this.footstepAccum += dt * speed;
-        if (this.footstepAccum > 1.85) {
-          this.footstepAccum = 0;
-          const isOutdoor = this.currentEnvKey !== 'lobby' && MAPS[this.snap.rules.mapId].outdoor;
-          schoolAudio.playFootstep(isOutdoor);
-        }
+        // Move relative to current camera yaw
+        dirX = norm.x * cosY + norm.y * sinY;
+        dirZ = -norm.x * sinY + norm.y * cosY;
       }
     }
-    // In FPS mode, character facing always matches camera look direction!
-    this.localPos.yaw = this.camYaw + Math.PI;
+
+    const inertia = stepVelocityInertia(this.localVel.x, this.localVel.z, dirX, dirZ, maxSpeed, dt);
+    this.localVel.x = inertia.vx;
+    this.localVel.z = inertia.vz;
+
+    if (inertia.speed > 0.02) {
+      const isGhost = localPlayer && !localPlayer.alive && this.snap.screen === 'playing';
+      const { colliders, bounds } = this.getActiveColliders();
+      if (isGhost) {
+        const nx = Math.max(bounds.minX + 0.5, Math.min(bounds.maxX - 0.5, this.localPos.x + this.localVel.x * dt));
+        const nz = Math.max(bounds.minZ + 0.5, Math.min(bounds.maxZ - 0.5, this.localPos.z + this.localVel.z * dt));
+        this.localPos.x = nx;
+        this.localPos.z = nz;
+        this.localSpeed = Math.hypot(this.localVel.x, this.localVel.z);
+      } else {
+        const res = stepSlidingCollision(
+          this.localPos.x,
+          this.localPos.z,
+          this.localVel.x,
+          this.localVel.z,
+          dt,
+          0.42,
+          colliders,
+          bounds
+        );
+        if (
+          res.bumpDist > 0.045 &&
+          this.carryBumpCooldown <= 0 &&
+          (localCarryId === 'reagents' || localCarryId === 'tray')
+        ) {
+          this.carryBumpCooldown = 0.65;
+          this.callbacks.onCarryBump?.(Math.min(1, res.bumpDist * 8));
+        }
+        this.localPos.x = res.x;
+        this.localPos.z = res.z;
+        this.localVel.x = res.vx;
+        this.localVel.z = res.vz;
+        this.localSpeed = Math.hypot(res.vx, res.vz);
+      }
+    } else {
+      this.localSpeed = 0;
+    }
+
+    const moving = this.localSpeed > 0.18;
+    const speedRatio = Math.min(1, this.localSpeed / maxSpeed);
+
+    // Smoothly turn character body to face movement direction in 3rd-person view
+    if (this.localSpeed > 0.25 && !this.snap.editingBlackboard) {
+      const targetYaw = Math.atan2(this.localVel.x, this.localVel.z);
+      this.localPos.yaw = lerpAngle(this.localPos.yaw, targetYaw, expDampAlpha(14, dt));
+    }
+
+    // Synced walk cycle bob, footstep audio & pooled foot dust puffs
+    if (moving) {
+      this.bobPhase += dt * (4.5 + speedRatio * 7.2);
+      this.footstepAccum += this.localSpeed * dt;
+      if (this.footstepAccum >= 1.72) {
+        this.footstepAccum = 0;
+        const isOutdoor = this.currentEnvKey !== 'lobby' && MAPS[this.snap.rules.mapId].outdoor;
+        schoolAudio.playFootstep(isOutdoor);
+        this.emitFootDust(this.localPos.x, this.localPos.z, speedRatio);
+      }
+      this.footDustEmitAccum += dt * speedRatio;
+      if (speedRatio > 0.35 && this.footDustEmitAccum >= 0.14) {
+        this.footDustEmitAccum = 0;
+        this.emitFootDust(this.localPos.x, this.localPos.z, speedRatio);
+      }
+    } else {
+      this.footstepAccum = Math.min(this.footstepAccum, 0.9);
+    }
+    this.updateFootDust(dt);
+
+    // Smooth inertial drag rotation for 3rd-person camera
+    if (!this.pointerDragging && !this.touchDragging) {
+      if (Math.abs(this.camYawVel) > 1e-4 || Math.abs(this.camPitchVel) > 1e-4) {
+        this.targetCamYaw += this.camYawVel * dt;
+        this.targetCamPitch = THREE.MathUtils.clamp(this.targetCamPitch + this.camPitchVel * dt, -0.82, 0.32);
+        const dragDecay = Math.exp(-9.5 * dt);
+        this.camYawVel *= dragDecay;
+        this.camPitchVel *= dragDecay;
+      }
+    }
+    this.camYaw = expDamp(this.camYaw, this.targetCamYaw, 15.5, dt);
+    this.camPitch = expDamp(this.camPitch, this.targetCamPitch, 15.5, dt);
 
     // Update lamp to follow player
     this.playerLamp.position.set(this.localPos.x, 2.5, this.localPos.z);
@@ -1626,17 +1778,17 @@ export class SchoolGameEngine {
       if (!entry) continue;
       const isLocal = p.id === this.snap.localPlayerId;
       const isMoving = isLocal ? moving : p.moving;
+      const actorSpeedScale = isLocal ? Math.max(0.25, speedRatio) : 1.0;
       const isWriting = p.editingBoard || (isLocal && this.snap.editingBlackboard);
       const isCarrying = Boolean(entry.rig.carryingVisualId) && p.alive;
 
       if (isLocal) {
-        const showLocalBody = this.faceInspectMode || this.snap.editingBlackboard;
-        entry.rig.root.visible = this.snap.screen !== 'title' && showLocalBody;
+        entry.rig.root.visible = this.snap.screen !== 'title';
         entry.rig.root.position.set(this.localPos.x, 0, this.localPos.z);
         entry.rig.root.rotation.y = this.localPos.yaw;
       } else {
-        entry.rig.root.position.lerp(_v3.set(p.x, 0, p.z), 1 - Math.exp(-10 * dt));
-        entry.rig.root.rotation.y = lerpAngle(entry.rig.root.rotation.y, p.yaw, 1 - Math.exp(-9 * dt));
+        entry.rig.root.position.lerp(_v3.set(p.x, 0, p.z), expDampAlpha(10, dt));
+        entry.rig.root.rotation.y = lerpAngle(entry.rig.root.rotation.y, p.yaw, expDampAlpha(9, dt));
       }
 
       // Natural periodic blinking animation!
@@ -1662,8 +1814,8 @@ export class SchoolGameEngine {
         entry.rig.kneeR.rotation.x = 0;
         entry.rig.bodyGroup.position.y = Math.sin(this.elapsed * 2.2) * 0.012;
       } else if (isMoving) {
-        entry.walkPhase += dt * (isCarrying ? 10.2 : 11.2);
-        const s = Math.sin(entry.walkPhase);
+        entry.walkPhase += dt * (isCarrying ? 10.2 : 11.2) * actorSpeedScale;
+        const s = Math.sin(entry.walkPhase) * actorSpeedScale;
         entry.rig.legL.rotation.x = s * (isCarrying ? 0.44 : 0.5);
         entry.rig.legR.rotation.x = -s * (isCarrying ? 0.44 : 0.5);
         entry.rig.kneeL.rotation.x = Math.max(0, -s) * 0.62;
@@ -1675,7 +1827,7 @@ export class SchoolGameEngine {
           entry.rig.armR.rotation.z = -0.18;
           entry.rig.elbowL.rotation.x = -0.68;
           entry.rig.elbowR.rotation.x = -0.68;
-          entry.rig.carryAnchor.position.y = 0.78 + Math.abs(Math.cos(entry.walkPhase)) * 0.025;
+          entry.rig.carryAnchor.position.y = 0.78 + Math.abs(Math.cos(entry.walkPhase)) * 0.025 * actorSpeedScale;
           entry.rig.carryAnchor.rotation.z = s * 0.035;
         } else {
           entry.rig.armL.rotation.x = -s * 0.44;
@@ -1685,7 +1837,7 @@ export class SchoolGameEngine {
           entry.rig.elbowL.rotation.x = -0.18 - Math.max(0, -s) * 0.25;
           entry.rig.elbowR.rotation.x = -0.18 - Math.max(0, s) * 0.25;
         }
-        entry.rig.bodyGroup.position.y = Math.abs(Math.cos(entry.walkPhase)) * 0.04;
+        entry.rig.bodyGroup.position.y = Math.abs(Math.cos(entry.walkPhase)) * 0.038 * actorSpeedScale;
         if (entry.rig.hairTailGroup) {
           entry.rig.hairTailGroup.rotation.x = 0.18 + Math.abs(s) * 0.16;
           entry.rig.hairTailGroup.rotation.z = s * 0.12;
@@ -1733,8 +1885,8 @@ export class SchoolGameEngine {
       this.callbacks.onLocalMove(this.localPos.x, this.localPos.z, this.localPos.yaw, moving, roomName);
     }
 
-    // Smooth camera choreography (FPS eye-level by default, V key for front face inspection!)
-    const damp = 1 - Math.exp(-10 * dt);
+    // Smooth camera choreography
+    const damp = expDampAlpha(10, dt);
     if (this.snap.screen === 'title') {
       // Gentle atmospheric sunset classroom pan showcasing blackboard, sliding door, sunset window & ceiling lamps
       const px = Math.sin(this.elapsed * 0.2) * 1.4 - 0.1;
@@ -1746,26 +1898,82 @@ export class SchoolGameEngine {
       this.camera.position.lerp(_camPos.set(0, 2.25, -0.35), damp);
       this.camera.lookAt(_camTarget.set(0, 2.22, -5.0));
     } else if (this.faceInspectMode) {
-      // Front-facing inspection camera (shows your friendly character AND held 3D carry item!)
+      // Front-facing inspection camera (shows your full friendly character AND held 3D carry item!)
       const fx = Math.sin(this.localPos.yaw);
       const fz = Math.cos(this.localPos.yaw);
-      const dist = 2.05;
+      const dist = 3.15;
       const cx = this.localPos.x + fx * dist;
       const cz = this.localPos.z + fz * dist;
-      this.camera.position.lerp(_camPos.set(cx, 1.24, cz), damp);
-      this.camera.lookAt(_camTarget.set(this.localPos.x, 1.02, this.localPos.z));
+      this.camera.position.lerp(_camPos.set(cx, 1.48, cz), damp);
+      this.camera.lookAt(_camTarget.set(this.localPos.x, 1.05, this.localPos.z));
     } else {
-      // True First-Person Shooter (FPS) eye-level camera!
-      const bobY = moving ? Math.abs(Math.sin(this.bobPhase)) * 0.036 : Math.sin(this.elapsed * 1.8) * 0.007;
-      const eyeY = 1.44 + bobY;
-      this.camera.position.set(this.localPos.x, eyeY, this.localPos.z);
+      // Third-person over-the-shoulder chase camera with velocity look-ahead,
+      // subtle micro-bob, gentle corridor lift, and asymmetric raycast pull-in/out.
+      const baseDist = this.currentEnvKey === 'lobby' ? 4.05 : 4.65;
+      const microBobY = moving ? Math.abs(Math.sin(this.bobPhase)) * 0.02 * speedRatio : 0;
+
+      // Subtle right-shoulder offset in gameplay so the character never blocks the hallway ahead
+      const shoulderMag = this.currentEnvKey === 'lobby' ? 0 : 0.42;
+      const rightX = Math.cos(this.camYaw) * shoulderMag;
+      const rightZ = -Math.sin(this.camYaw) * shoulderMag;
+
+      // Subtle look-ahead in direction of travel (clamped so it never whips around)
+      const leadX = THREE.MathUtils.clamp(this.localVel.x * 0.22, -0.85, 0.85);
+      const leadZ = THREE.MathUtils.clamp(this.localVel.z * 0.22, -0.85, 0.85);
+      const targetFocusX = this.localPos.x + leadX + rightX;
+      const targetFocusY = (this.currentEnvKey === 'lobby' ? 1.24 : 1.32) + microBobY;
+      const targetFocusZ = this.localPos.z + leadZ + rightZ;
+
+      const focusAlpha = expDampAlpha(9.5, dt);
+      this.camFocus.x += (targetFocusX - this.camFocus.x) * focusAlpha;
+      this.camFocus.y += (targetFocusY - this.camFocus.y) * focusAlpha;
+      this.camFocus.z += (targetFocusZ - this.camFocus.z) * focusAlpha;
 
       const cosP = Math.cos(this.camPitch);
-      const lookX = -Math.sin(this.camYaw) * cosP;
-      const lookY = Math.sin(this.camPitch);
-      const lookZ = -Math.cos(this.camYaw) * cosP;
-      _camTarget.set(this.localPos.x + lookX, eyeY + lookY, this.localPos.z + lookZ);
-      this.camera.lookAt(_camTarget);
+      const dirBackX = Math.sin(this.camYaw) * cosP;
+      const dirBackY = -Math.sin(this.camPitch);
+      const dirBackZ = Math.cos(this.camYaw) * cosP;
+
+      // Raycast along XZ backward direction to avoid walls & corners cleanly
+      const horizLen = Math.hypot(dirBackX, dirBackZ);
+      let desiredDist = baseDist;
+      if (horizLen > 1e-4) {
+        const rx = dirBackX / horizLen;
+        const rz = dirBackZ / horizLen;
+        const maxRayDist = baseDist * horizLen;
+        const { colliders } = this.getActiveColliders();
+        let minHit = maxRayDist;
+        for (const box of colliders) {
+          if (box.solidCamera === false) continue;
+          const hit = rayAABBIntersection(this.localPos.x, this.localPos.z, rx, rz, minHit, box);
+          if (hit !== null && hit < minHit) {
+            minHit = hit;
+          }
+        }
+        desiredDist = Math.max(1.3, Math.min(baseDist, (minHit - 0.26) / horizLen));
+      }
+
+      // Asymmetric smoothing: snap inward swiftly, glide back outward gently
+      this.camDist = smoothCameraDistanceAsymmetric(this.camDist, desiredDist, dt);
+
+      // Gentle height lift when a rear wall pulls the camera close, preserving the sightline ahead
+      const wallLiftY =
+        this.currentEnvKey === 'lobby' ? 0 : Math.max(0, (2.6 - this.camDist) * 0.22);
+
+      const desiredCamX = this.camFocus.x + dirBackX * this.camDist;
+      const desiredCamY = Math.max(
+        1.15,
+        Math.min(3.1, this.camFocus.y + dirBackY * this.camDist + wallLiftY)
+      );
+      const desiredCamZ = this.camFocus.z + dirBackZ * this.camDist;
+
+      const posAlpha = expDampAlpha(13.5, dt);
+      this.camWorldPos.x += (desiredCamX - this.camWorldPos.x) * posAlpha;
+      this.camWorldPos.y += (desiredCamY - this.camWorldPos.y) * posAlpha;
+      this.camWorldPos.z += (desiredCamZ - this.camWorldPos.z) * posAlpha;
+
+      this.camera.position.copy(this.camWorldPos);
+      this.camera.lookAt(this.camFocus);
     }
 
     // Project 3D name labels & speech bubbles (throttled ~12Hz)
@@ -1787,8 +1995,8 @@ export class SchoolGameEngine {
 
     for (const p of this.snap.players) {
       const isLocal = p.id === this.snap.localPlayerId;
-      // Don't float our own name tag in front of our eyes in FPS mode!
-      if (isLocal && !this.faceInspectMode && !this.snap.editingBlackboard) continue;
+      // Show own name tag only when actively speaking (never over forehead in face inspection)
+      if (isLocal && !this.snap.editingBlackboard && !(p.bubbleUntil && p.bubbleUntil > now)) continue;
       if (!p.alive && localIsAlive && !isLocal) continue;
       const entry = this.actors.get(p.id);
       if (!entry) continue;
@@ -1875,7 +2083,7 @@ export class SchoolGameEngine {
     const now = performance.now();
     const rawDt = (now - this.lastTime) / 1000;
     this.lastTime = now;
-    const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+    const dt = clampDeltaTime(rawDt);
 
     this.stepSimulation(dt);
     this.renderer.render(this.scene, this.camera);
@@ -1912,44 +2120,76 @@ export class SchoolGameEngine {
 
   private onBlur = () => {
     this.keys.clear();
+    this.pointerDragging = false;
+    this.activePointerId = null;
     this.touchDragging = false;
     this.activeTouchId = null;
-    this.joyVec.x = 0;
-    this.joyVec.y = 0;
+    this.joyRaw.x = 0;
+    this.joyRaw.y = 0;
+    this.joySmooth.x = 0;
+    this.joySmooth.y = 0;
   };
 
-  private onPointerLockChange = () => {
-    this.pointerLocked = document.pointerLockElement === this.renderer.domElement;
-    this.callbacks.onPointerLockChange?.(this.pointerLocked);
+  private onVisibilityChange = () => {
+    if (!document.hidden) {
+      this.lastTime = performance.now();
+    } else {
+      this.keys.clear();
+      this.pointerDragging = false;
+      this.touchDragging = false;
+    }
   };
 
-  private onPointerLockError = () => {
-    this.pointerLocked = false;
-    this.callbacks.onPointerLockChange?.(false);
-  };
-
-  private onMouseMove = (e: MouseEvent) => {
-    if (!this.pointerLocked || !this.snap.allowMovement || this.snap.editingBlackboard) return;
-    const sens = 0.0024 * this.snap.cameraSensitivity;
-    this.camYaw -= e.movementX * sens;
-    this.camPitch = THREE.MathUtils.clamp(this.camPitch - e.movementY * sens, -1.05, 0.92);
-  };
-
-  private onCanvasClick = (e: MouseEvent) => {
+  private onPointerDown = (e: PointerEvent) => {
     if (e.target !== this.renderer.domElement) return;
     schoolAudio.unlock();
-    this.requestFpsLock();
+    if (e.pointerType === 'touch') return; // handled by right-half touch handlers
+    if (!this.snap.allowMovement || this.snap.editingBlackboard) return;
+    this.pointerDragging = true;
+    this.activePointerId = e.pointerId;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+    this.camYawVel = 0;
+    this.camPitchVel = 0;
+    try {
+      this.renderer.domElement.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore synthetic events
+    }
+  };
+
+  private onPointerMove = (e: PointerEvent) => {
+    if (!this.pointerDragging || this.activePointerId !== e.pointerId) return;
+    if (!this.snap.allowMovement || this.snap.editingBlackboard) return;
+    const dx = e.clientX - this.lastPointerX;
+    const dy = e.clientY - this.lastPointerY;
+    this.lastPointerX = e.clientX;
+    this.lastPointerY = e.clientY;
+    const sens = 0.0052 * this.snap.cameraSensitivity;
+    this.targetCamYaw -= dx * sens;
+    this.targetCamPitch = THREE.MathUtils.clamp(this.targetCamPitch - dy * sens, -0.82, 0.32);
+    // Feed subtle inertia velocity for smooth glide on release
+    this.camYawVel = -dx * sens * 26;
+    this.camPitchVel = -dy * sens * 18;
+  };
+
+  private onPointerUp = (e: PointerEvent) => {
+    if (this.activePointerId !== e.pointerId) return;
+    this.pointerDragging = false;
+    this.activePointerId = null;
   };
 
   private onTouchStart = (e: TouchEvent) => {
     if (e.target !== this.renderer.domElement) return;
     schoolAudio.unlock();
-    const t = Array.from(e.changedTouches).find((tt) => tt.clientX > window.innerWidth * 0.4);
+    const t = Array.from(e.changedTouches).find((tt) => tt.clientX > window.innerWidth * 0.42);
     if (!t) return;
     this.touchDragging = true;
     this.activeTouchId = t.identifier;
     this.lastTouchX = t.clientX;
     this.lastTouchY = t.clientY;
+    this.camYawVel = 0;
+    this.camPitchVel = 0;
   };
 
   private onTouchMove = (e: TouchEvent) => {
@@ -1960,9 +2200,11 @@ export class SchoolGameEngine {
     const dy = t.clientY - this.lastTouchY;
     this.lastTouchX = t.clientX;
     this.lastTouchY = t.clientY;
-    const sens = 0.0052 * this.snap.cameraSensitivity;
-    this.camYaw -= dx * sens;
-    this.camPitch = THREE.MathUtils.clamp(this.camPitch - dy * sens, -0.95, 0.85);
+    const sens = 0.0062 * this.snap.cameraSensitivity;
+    this.targetCamYaw -= dx * sens;
+    this.targetCamPitch = THREE.MathUtils.clamp(this.targetCamPitch - dy * sens, -0.82, 0.32);
+    this.camYawVel = -dx * sens * 24;
+    this.camPitchVel = -dy * sens * 16;
   };
 
   private onTouchEnd = (e: TouchEvent) => {
@@ -1978,10 +2220,11 @@ export class SchoolGameEngine {
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onBlur);
-    document.addEventListener('pointerlockchange', this.onPointerLockChange);
-    document.addEventListener('pointerlockerror', this.onPointerLockError);
-    document.addEventListener('mousemove', this.onMouseMove);
-    this.renderer.domElement.addEventListener('click', this.onCanvasClick);
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
+    this.renderer.domElement.addEventListener('pointerdown', this.onPointerDown);
+    window.addEventListener('pointermove', this.onPointerMove);
+    window.addEventListener('pointerup', this.onPointerUp);
+    window.addEventListener('pointercancel', this.onPointerUp);
     this.renderer.domElement.addEventListener('touchstart', this.onTouchStart, { passive: true });
     window.addEventListener('touchmove', this.onTouchMove, { passive: true });
     window.addEventListener('touchend', this.onTouchEnd);
@@ -2005,21 +2248,15 @@ export class SchoolGameEngine {
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onBlur);
-    document.removeEventListener('pointerlockchange', this.onPointerLockChange);
-    document.removeEventListener('pointerlockerror', this.onPointerLockError);
-    document.removeEventListener('mousemove', this.onMouseMove);
-    this.renderer.domElement.removeEventListener('click', this.onCanvasClick);
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    this.renderer.domElement.removeEventListener('pointerdown', this.onPointerDown);
+    window.removeEventListener('pointermove', this.onPointerMove);
+    window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onPointerUp);
     this.renderer.domElement.removeEventListener('touchstart', this.onTouchStart);
     window.removeEventListener('touchmove', this.onTouchMove);
     window.removeEventListener('touchend', this.onTouchEnd);
     window.removeEventListener('touchcancel', this.onTouchEnd);
-    if (document.pointerLockElement === this.renderer.domElement) {
-      try {
-        document.exitPointerLock?.();
-      } catch {
-        // Ignore
-      }
-    }
     this.resizeObserver?.disconnect();
 
     this.actors.forEach((entry) => entry.rig.dispose());

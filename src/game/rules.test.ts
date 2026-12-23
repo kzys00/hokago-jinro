@@ -20,6 +20,13 @@ import {
   STUDENT_PALETTE,
   getDifficultyMultiplier,
   getActiveTaskCoord,
+  clampDeltaTime,
+  applyJoystickDeadzone,
+  normalizeMoveInput,
+  stepVelocityInertia,
+  stepSlidingCollision,
+  smoothCameraDistanceAsymmetric,
+  eliminationLabel,
 } from './rules';
 import {
   ALL_TASKS_CATALOG,
@@ -70,27 +77,21 @@ test('rule validation prevents impossible wolf/role counts', () => {
   const noStudents = {
     ...base,
     maxPlayers: 4,
-    modeId: 'night_class' as const,
-    roles: { saboteur: 1, prankster: 1, seer: 2, monitor: 2, newspaper: 0 },
+    roles: { prankster: 1, seer: 2, newspaper: 1 },
   };
   assert.equal(validateRules(noStudents).valid, false);
+  assert.equal(eliminationLabel('festival_realtime'), '反省文100枚');
 });
 
-test('assignRoles returns exact count and respects mode roles', () => {
+test('assignRoles returns exact count for unified festival_realtime mode', () => {
   const ids = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'];
   const festival = assignRoles(ids, { ...defaultRules(), modeId: 'festival_realtime' });
   assert.equal(Object.keys(festival).length, 6);
   const festivalRoles = Object.values(festival);
   assert.equal(festivalRoles.filter((r) => r === 'prankster').length, 1);
-  assert.equal(festivalRoles.filter((r) => r === 'saboteur').length, 0);
-  assert.equal(festivalRoles.filter((r) => r === 'monitor').length, 0);
+  assert.equal(festivalRoles.filter((r) => r === 'seer').length, 1);
   assert.equal(festivalRoles.filter((r) => r === 'newspaper').length, 1);
-
-  const night = assignRoles(ids, { ...defaultRules(), modeId: 'night_class' });
-  const nightRoles = Object.values(night);
-  assert.equal(nightRoles.filter((r) => r === 'saboteur').length, 1);
-  assert.equal(nightRoles.filter((r) => r === 'monitor').length, 1);
-  assert.equal(nightRoles.filter((r) => r === 'newspaper').length, 0);
+  assert.equal(festivalRoles.filter((r) => r === 'student').length, 3);
 });
 
 test('all map task spots and emergency buttons sit inside bounds and outside solid walls', () => {
@@ -131,7 +132,7 @@ test('win condition and vote tally handle all outcomes', () => {
     checkWinCondition({
       players: [
         { alive: true, role: 'student' },
-        { alive: false, role: 'saboteur' },
+        { alive: false, role: 'prankster' },
       ],
       taskDone: 1,
       taskTotal: 5,
@@ -387,3 +388,63 @@ test('BFS shortest path connects distant rooms on all 3 maps and angle wrap work
     );
   }
 });
+
+test('Part 1 game feel: dt clamp, diagonal normalize, deadzone, inertia, sliding collision, asymmetric camera', () => {
+  // 1. dt clamping prevents tab-switch warp/explosion
+  assert.equal(clampDeltaTime(2.5), 0.05);
+  assert.equal(clampDeltaTime(0), 0.001);
+  assert.equal(clampDeltaTime(NaN), 1 / 60);
+  assert.ok(Math.abs(clampDeltaTime(0.016) - 0.016) < 1e-6);
+
+  // 2. Diagonal input normalization prevents faster diagonal speed
+  const diag = normalizeMoveInput(1, 1);
+  assert.ok(Math.abs(Math.hypot(diag.x, diag.y) - 1) < 1e-5);
+  const analog = normalizeMoveInput(0.4, 0.3);
+  assert.ok(Math.abs(analog.mag - 0.5) < 1e-5);
+
+  // 3. Touch joystick deadzone (0.12) eliminates micro-jitter with smooth remapping
+  const dzLow = applyJoystickDeadzone(0.08, 0.05);
+  assert.equal(dzLow.x, 0);
+  assert.equal(dzLow.y, 0);
+  const dzEdge = applyJoystickDeadzone(0.14, 0);
+  assert.ok(dzEdge.x > 0 && dzEdge.x < 0.05, `Expected gentle start just past deadzone, got ${dzEdge.x}`);
+  const dzMax = applyJoystickDeadzone(1, 0);
+  assert.ok(Math.abs(dzMax.x - 1) < 1e-5);
+
+  // 4. Exponential inertia reaches ~90% speed in 0.12s and decays ~90% in 0.16s
+  let vx = 0;
+  let vz = 0;
+  for (let i = 0; i < 12; i++) {
+    const step = stepVelocityInertia(vx, vz, 1, 0, 5.6, 0.01);
+    vx = step.vx;
+    vz = step.vz;
+  }
+  assert.ok(vx > 5.6 * 0.87 && vx < 5.6 * 0.94, `Expected ~90% speed at 0.12s, got ${vx}`);
+  for (let i = 0; i < 16; i++) {
+    const step = stepVelocityInertia(vx, vz, 0, 0, 5.6, 0.01);
+    vx = step.vx;
+    vz = step.vz;
+  }
+  assert.ok(vx < 5.6 * 0.15, `Expected ~90% stop decay at 0.16s, got ${vx}`);
+
+  // 5. Push-out sliding collision removes inward velocity while preserving tangent glide
+  const wall = { minX: 2, maxX: 3, minZ: -10, maxZ: 10 };
+  const slide = stepSlidingCollision(1.55, 0, 4.0, 4.0, 0.05, 0.42, [wall], {
+    minX: -10,
+    maxX: 10,
+    minZ: -10,
+    maxZ: 10,
+  });
+  assert.ok(slide.x <= 1.59, `Expected pushed outside wall <= 1.58, got ${slide.x}`);
+  assert.ok(slide.z > 0.18, `Expected smooth Z slide motion > 0.18, got ${slide.z}`);
+  assert.ok(Math.abs(slide.vx) < 0.05, `Inward X velocity should cancel on wall hit, got ${slide.vx}`);
+  assert.ok(Math.abs(slide.vz - 4.0) < 0.05, `Tangent Z velocity should remain intact, got ${slide.vz}`);
+
+  // 6. Asymmetric camera smoothing pulls in much faster than it pulls out
+  const pullIn = smoothCameraDistanceAsymmetric(4.6, 1.5, 0.05);
+  const pullOut = smoothCameraDistanceAsymmetric(1.5, 4.6, 0.05);
+  const deltaIn = Math.abs(4.6 - pullIn);
+  const deltaOut = Math.abs(pullOut - 1.5);
+  assert.ok(deltaIn > deltaOut * 2.2, `Expected pull-in (${deltaIn}) much faster than pull-out (${deltaOut})`);
+});
+

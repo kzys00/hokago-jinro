@@ -67,9 +67,7 @@ export const MeetingModal: React.FC<Props> = ({
   const reasonTitle =
     meeting.reason === 'emergency'
       ? '緊急学級会'
-      : meeting.reason === 'report'
-      ? `${meeting.victimName ?? '生徒'} の通報会議`
-      : '朝のホームルーム';
+      : `${meeting.victimName ?? '生徒'} の通報会議`;
 
   const unsubmittedPhotos = myPhotos.filter((p) => !p.submitted);
   const submittedCount = meeting.submittedPhotos.length;
@@ -137,11 +135,10 @@ export const MeetingModal: React.FC<Props> = ({
           ))}
         </div>
 
-        {/* Morning HR / Victim summary strip */}
-        {(meeting.morningSummary || meeting.victimRoom) && (
+        {/* Victim summary strip */}
+        {meeting.victimRoom && (
           <div className="bg-[#f5e082]/55 border-b border-[#73573e]/20 px-5 py-2 text-xs font-bold text-[#4a3918]">
-            {meeting.morningSummary ||
-              `発見場所：${meeting.victimRoom} ／ 通報者：${meeting.callerName}`}
+            {`発見場所：${meeting.victimRoom} ／ 通報者：${meeting.callerName}`}
           </div>
         )}
 

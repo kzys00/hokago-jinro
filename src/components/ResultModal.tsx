@@ -88,9 +88,6 @@ export const ResultModal: React.FC<Props> = ({ result, onReturnLobby, onReturnTi
                   {(p.kills ?? 0) > 0 && (
                     <span className="text-[#f2958b] text-[10.5px]">撃破{p.kills}</span>
                   )}
-                  {(p.protects ?? 0) > 0 && (
-                    <span className="text-[#9bd0ba] text-[10.5px]">護衛{p.protects}</span>
-                  )}
                   <span className={p.alive ? 'text-[#f1efea]/75' : 'text-[#d4655a]'}>
                     {p.alive ? '生存' : eliminationLabel(result.modeId)}
                   </span>

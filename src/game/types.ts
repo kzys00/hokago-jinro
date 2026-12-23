@@ -3,19 +3,17 @@ export type AppScreen =
   | 'lobby'
   | 'playing'
   | 'meeting'
-  | 'night'
   | 'gameover';
 
 export type MapId = 'classroom' | 'special' | 'schoolyard';
 
-export type GameModeId = 'night_class' | 'festival_realtime';
+/** Unified single mode: いつでもキル（文化祭モード） */
+export type GameModeId = 'festival_realtime';
 
 export type RoleId =
   | 'student'
-  | 'saboteur'
   | 'prankster'
   | 'seer'
-  | 'monitor'
   | 'newspaper';
 
 export type HairStyle = 'bob' | 'short' | 'ponytail' | 'center' | 'glasses_short';
@@ -289,10 +287,8 @@ export interface MapDefinition {
 }
 
 export interface RoleCounts {
-  saboteur: number;
   prankster: number;
   seer: number;
-  monitor: number;
   newspaper: number;
 }
 
@@ -335,7 +331,6 @@ export interface PlayerState {
   bubbleText?: string;
   bubbleUntil?: number;
   kills?: number;
-  protects?: number;
   history?: string[];
   /** Synced 3D carry item mesh shown in front of player's hands */
   carryingVisualId?: CarryVisualId | null;
@@ -410,7 +405,7 @@ export interface ActiveSabotage {
 }
 
 export interface MeetingState {
-  reason: 'emergency' | 'report' | 'morning_hr';
+  reason: 'emergency' | 'report';
   callerName: string;
   victimName?: string;
   victimRoom?: string;
@@ -424,8 +419,6 @@ export interface MeetingState {
   showRoleOnEject?: boolean;
   tie: boolean;
   submittedPhotos: PhotoEvidence[];
-  morningSummary?: string;
-  morningHighlight?: 'victim' | 'saved' | 'none';
 }
 
 export interface GameResult {
@@ -443,7 +436,6 @@ export interface GameResult {
     tasksCompleted: number;
     tasksTotal: number;
     kills?: number;
-    protects?: number;
     isBot: boolean;
   }>;
   photos: PhotoEvidence[];
@@ -463,9 +455,7 @@ export interface PublicSyncState {
   players: PlayerState[];
   countdown: number | null;
   phaseLabel: string;
-  isNight: boolean;
   dayNumber: number;
-  phaseTimer: number;
   taskProgressDone: number;
   taskProgressTotal: number;
   victims: VictimBody[];
@@ -527,8 +517,6 @@ export type NetMessage =
   | { type: 'action_fix_sabotage'; spotId: string }
   | { type: 'action_seer'; targetId: string }
   | { type: 'seer_result'; report: SeerReport }
-  | { type: 'action_protect'; targetId: string }
   | { type: 'action_vote'; targetId: string }
   | { type: 'action_submit_photo'; photo: PhotoEvidence }
-  | { type: 'night_submit'; action: 'kill' | 'seer' | 'protect' | 'skip'; targetId?: string }
   | { type: 'host_closing' };
