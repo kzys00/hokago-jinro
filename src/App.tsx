@@ -1,2041 +1,880 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Crown, Eye } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { CheckCircle2, RotateCcw, WifiOff } from 'lucide-react';
+import { TitleScreen } from './components/TitleScreen';
+import { LobbyHUD } from './components/LobbyHUD';
+import { LOBBY_ROOM_BOUNDS, LobbyClassroomRenderer } from './game/lobbyCanvas';
+import { PeerNetwork } from './game/network';
+import { schoolAudio } from './game/audio';
 import {
-  ActiveSabotage,
-  AssignedTask,
-  CarryStage,
-  CarryTaskKind,
-  CarryVisualId,
+  CPU_PERSONALITIES,
+  DEFAULT_PLAYER_APPEARANCE,
+  assignRoles,
+  defaultRules,
+  roleDisplayName,
+  sanitizeRules,
+  validateRules,
+} from './game/rules';
+import {
   ChatMessage,
-  DebugBotPath,
-  GameResult,
-  GameSettings,
-  LabelProjection,
   LobbyRules,
   NetMessage,
-  PhotoEvidence,
   PlayerState,
   PublicSyncState,
   RoleId,
-  RoleRevealInfo,
-  SabotageType,
-  SeerReport,
-  TaskKind,
-  WitnessEvent,
 } from './game/types';
-import { ALL_TASKS_CATALOG, MAPS, getCarryTasksForMap, getRoomNameAt } from './game/maps';
-import {
-  BotMotionState,
-  EMERGENCY_INTERACT_RADIUS,
-  createBotMotionState,
-  getMapAllColliders,
-  stepBotSteering,
-} from './game/ai';
-import {
-  BOT_NAMES,
-  assignRoles,
-  checkWinCondition,
-  defaultRules,
-  eliminationLabel,
-  generateBotTestimony,
-  getActiveTaskCoord,
-  isWolfRole,
-  makeBotAppearance,
-  pickBotVote,
-  pickTasksForPlayer,
-  roleDisplayName,
-  tallyVotes,
-} from './game/rules';
-import { SchoolGameEngine } from './game/engine';
-import { PeerNetwork } from './game/network';
-import { schoolAudio } from './game/audio';
-import { TitleScreen } from './components/TitleScreen';
-import { LobbyHUD } from './components/LobbyHUD';
-import { GameHUD } from './components/GameHUD';
-import { TaskModal } from './components/TaskModal';
-import { MeetingModal } from './components/MeetingModal';
-import { ResultModal } from './components/ResultModal';
-import { SettingsModal, DebugActions } from './components/SettingsModal';
-import { VirtualJoystick } from './components/VirtualJoystick';
-import { RoleRevealOverlay } from './components/RoleRevealOverlay';
 
-const MAX_CHAT = 50;
+function makeMessageId(): string {
+  return `m_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
 
-function makeInitialState(): PublicSyncState {
+function makeSystemMessage(text: string): ChatMessage {
   return {
-    screen: 'title',
-    roomCode: '',
-    rules: defaultRules(),
-    players: [],
-    countdown: null,
-    phaseLabel: '文化祭・自由行動',
-    dayNumber: 1,
-    taskProgressDone: 0,
-    taskProgressTotal: 0,
-    victims: [],
-    sabotage: null,
-    meeting: null,
-    result: null,
-    chat: [],
-    lastToast: null,
-    emergencyUsesLeft: 2,
+    id: makeMessageId(),
+    senderId: 'system',
+    senderName: '放送室',
+    text,
+    timestamp: Date.now(),
+    system: true,
   };
 }
 
-function nowTimeStr() {
-  const d = new Date();
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-}
+/**
+ * Arranges up to 20 students comfortably in the open classroom center
+ * without overlapping the perimeter desks or north-wall chalkboard.
+ */
+function layoutPlayersInLobby(players: PlayerState[], hostEditingBoard: boolean): PlayerState[] {
+  const cx = 740;
+  const cy = 548;
+  const safeMinX = LOBBY_ROOM_BOUNDS.minX + 168;
+  const safeMaxX = LOBBY_ROOM_BOUNDS.maxX - 168;
+  const safeMinY = LOBBY_ROOM_BOUNDS.minY + 46;
+  const safeMaxY = LOBBY_ROOM_BOUNDS.maxY - 110;
 
-export default function App() {
-  const mountRef = useRef<HTMLDivElement>(null);
-  const engineRef = useRef<SchoolGameEngine | null>(null);
-  const netRef = useRef<PeerNetwork | null>(null);
-
-  const [syncState, setSyncState] = useState<PublicSyncState>(makeInitialState);
-  const syncRef = useRef<PublicSyncState>(syncState);
-  syncRef.current = syncState;
-
-  const [myId, setMyId] = useState('local-host');
-  const myIdRef = useRef('local-host');
-  myIdRef.current = myId;
-
-  const [isHost, setIsHost] = useState(true);
-  const isHostRef = useRef(true);
-  isHostRef.current = isHost;
-
-  const [isSolo, setIsSolo] = useState(true);
-  const isSoloRef = useRef(true);
-  isSoloRef.current = isSolo;
-
-  const [myRole, setMyRole] = useState<RoleId>('student');
-  const [myAllies, setMyAllies] = useState<string[]>([]);
-  const [myTasks, setMyTasks] = useState<AssignedTask[]>([]);
-  const [myPhotos, setMyPhotos] = useState<PhotoEvidence[]>([]);
-  const [allPhotos, setAllPhotos] = useState<PhotoEvidence[]>([]);
-  const [seerReports, setSeerReports] = useState<SeerReport[]>([]);
-  const [roleReveal, setRoleReveal] = useState<RoleRevealInfo | null>(null);
-  const [sabMenuSignal, setSabMenuSignal] = useState(0);
-
-  const [editingBoard, setEditingBoard] = useState(false);
-  const [activeTask, setActiveTask] = useState<AssignedTask | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [connectBusy, setConnectBusy] = useState(false);
-  const [connectError, setConnectError] = useState<string | null>(null);
-  const [hostLostModal, setHostLostModal] = useState(false);
-  const [flashWhite, setFlashWhite] = useState(false);
-
-  const [localPos, setLocalPos] = useState({ x: 0, z: 3.9, roomName: '2年B組（放課後）' });
-  const [faceViewActive, setFaceViewActive] = useState(false);
-  const [labels, setLabels] = useState<LabelProjection[]>([]);
-  const [killCooldown, setKillCooldown] = useState(0);
-  const [roleCooldown, setRoleCooldown] = useState(0);
-  const [sabotageCooldown, setSabotageCooldown] = useState(0);
-  const [debugVisualize, setDebugVisualize] = useState(false);
-  const [fullMapOpen, setFullMapOpen] = useState(false);
-  const [carryShock, setCarryShock] = useState(0);
-
-  const [settings, setSettings] = useState<GameSettings>({
-    volume: 0.55,
-    muted: false,
-    cameraSensitivity: 1.0,
-    cpuDifficulty: 'normal',
-    taskDifficulty: 'normal',
-    forcedRole: 'random',
-  });
-  const settingsRef = useRef(settings);
-  settingsRef.current = settings;
-
-  // Smooth decay for fragile carry shock gauge
-  useEffect(() => {
-    if (carryShock <= 0) return;
-    const id = window.setInterval(() => {
-      setCarryShock((s) => (s <= 1.5 ? 0 : s - 1.5));
-    }, 220);
-    return () => window.clearInterval(id);
-  }, [carryShock > 0]);
-
-  // Host-only secret authority refs (never leaked to clients!)
-  const rolesRef = useRef<Record<string, RoleId>>({});
-  const allTasksRef = useRef<Record<string, AssignedTask[]>>({});
-  const witnessesRef = useRef<WitnessEvent[]>([]);
-  const killsByPlayerRef = useRef<Record<string, number>>({});
-  const botMotionsRef = useRef<Record<string, BotMotionState>>({});
-  const debugBotPathsRef = useRef<DebugBotPath[]>([]);
-  const botKillCdRef = useRef<Record<string, number>>({});
-  const countdownTimerRef = useRef<number | null>(null);
-  const roleRevealTimerRef = useRef<number | null>(null);
-  const toastSeqRef = useRef(1);
-
-  // Detect touch device (PC must NEVER show virtual joystick!)
-  const isTouchDevice = useMemo(() => {
-    if (typeof window === 'undefined') return false;
-    return window.matchMedia('(pointer: coarse)').matches;
-  }, []);
-
-  // Sync audio settings
-  useEffect(() => {
-    schoolAudio.setVolume(settings.volume);
-    schoolAudio.setMuted(settings.muted);
-  }, [settings.volume, settings.muted]);
-
-  // Mirror state machine to document.body.dataset.state
-  useEffect(() => {
-    document.body.dataset.state = syncState.screen;
-  }, [syncState.screen]);
-
-  const commitState = useCallback((updater: (prev: PublicSyncState) => PublicSyncState, broadcast = true) => {
-    setSyncState((prev) => {
-      const next = updater(prev);
-      syncRef.current = next;
-      if (broadcast && isHostRef.current && !isSoloRef.current) {
-        netRef.current?.broadcastState(next);
-      }
-      return next;
-    });
-  }, []);
-
-  const pushChat = useCallback(
-    (senderId: string, senderName: string, text: string, opts?: { system?: boolean; color?: string; ghostOnly?: boolean }) => {
-      const msg: ChatMessage = {
-        id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        senderId,
-        senderName,
-        senderColor: opts?.color,
-        text,
-        timestamp: Date.now(),
-        system: opts?.system,
-        ghostOnly: opts?.ghostOnly,
-      };
-      commitState((prev) => ({
-        ...prev,
-        chat: [...prev.chat.slice(-(MAX_CHAT - 1)), msg],
-        players: opts?.system || opts?.ghostOnly
-          ? prev.players
-          : prev.players.map((p) =>
-              p.id === senderId ? { ...p, bubbleText: text, bubbleUntil: Date.now() + 4500 } : p
-            ),
-      }));
-    },
-    [commitState]
-  );
-
-  const showToast = useCallback(
-    (text: string, tone: 'info' | 'warn' | 'danger' | 'success' = 'info') => {
-      const id = toastSeqRef.current++;
-      commitState((prev) => ({ ...prev, lastToast: { id, text, tone } }));
-    },
-    [commitState]
-  );
-
-  // Sync NPCs to fill remaining slots in Solo mode
-  const fillBotsIfSolo = useCallback((players: PlayerState[], maxPlayers: number): PlayerState[] => {
-    const humans = players.filter((p) => !p.isBot);
-    const out = [...humans];
-    let botIdx = 0;
-    while (out.length < maxPlayers && botIdx < BOT_NAMES.length) {
-      const id = `bot_${botIdx}`;
-      const existing = players.find((p) => p.id === id);
-      if (existing) {
-        out.push(existing);
-      } else {
-        const lobbySpots: Array<[number, number]> = [
-          [-1.75, 1.55],
-          [1.75, 1.55],
-          [-0.9, 0.55],
-          [0.9, 0.55],
-          [0.0, -0.55],
-          [-1.85, -1.15],
-          [1.85, -1.15],
-          [-0.85, -1.95],
-          [0.85, -1.95],
-        ];
-        const [sx, sz] = lobbySpots[botIdx % lobbySpots.length];
-        out.push({
-          id,
-          name: BOT_NAMES[botIdx],
-          isHost: false,
-          isBot: true,
-          appearance: makeBotAppearance(botIdx + 1),
-          x: sx,
-          y: 0,
-          z: sz,
-          yaw: Math.atan2(-sx, 3.9 - sz),
-          moving: false,
-          editingBoard: false,
-          alive: true,
-          connected: true,
-          tasksCompleted: 0,
-          tasksTotal: 0,
-        });
-      }
-      botIdx++;
-    }
-    return out;
-  }, []);
-
-  // ---------- Host-authoritative Game Flow ----------
-  const finalizeGameIfWon = useCallback(
-    (stateSnapshot: PublicSyncState, sabotageFailed = false): boolean => {
-      const playersWithRoles = stateSnapshot.players.map((p) => ({
-        alive: p.alive,
-        role: rolesRef.current[p.id] ?? 'student',
-      }));
-      const outcome = checkWinCondition({
-        players: playersWithRoles,
-        taskDone: stateSnapshot.taskProgressDone,
-        taskTotal: stateSnapshot.taskProgressTotal,
-        sabotageFailed,
-      });
-      if (!outcome) return false;
-
-      const result: GameResult = {
-        winner: outcome.winner,
-        reason: outcome.reason,
-        modeId: stateSnapshot.rules.modeId,
-        mapId: stateSnapshot.rules.mapId,
-        players: stateSnapshot.players.map((p) => ({
-          id: p.id,
-          name: p.name,
-          color: p.appearance.color,
-          appearance: p.appearance,
-          role: rolesRef.current[p.id] ?? 'student',
-          alive: p.alive,
-          tasksCompleted: p.tasksCompleted,
-          tasksTotal: p.tasksTotal,
-          kills: killsByPlayerRef.current[p.id] ?? 0,
-          isBot: p.isBot,
-        })),
-        photos: allPhotos.length > 0 ? allPhotos : stateSnapshot.meeting?.submittedPhotos ?? [],
-      };
-      schoolAudio.playResultFanfare(outcome.winner === 'students');
-      setRoleReveal(null);
-      commitState((prev) => ({
-        ...prev,
-        screen: 'gameover',
-        result,
-        sabotage: null,
-        meeting: null,
-        countdown: null,
-      }));
-      return true;
-    },
-    [allPhotos, commitState]
-  );
-
-  const startMatchHost = useCallback(() => {
-    const prev = syncRef.current;
-    const map = MAPS[prev.rules.mapId];
-    const assigned = assignRoles(
-      prev.players.map((p) => p.id),
-      prev.rules
-    );
-
-    // Optional debug forced starting role for host
-    const forced = settingsRef.current.forcedRole ?? 'random';
-    if (forced !== 'random') {
-      const swapEntry = Object.entries(assigned).find(
-        ([pid, r]) => pid !== myIdRef.current && r === forced
-      );
-      if (swapEntry) {
-        const [swapId] = swapEntry;
-        assigned[swapId] = assigned[myIdRef.current] ?? 'student';
-      }
-      assigned[myIdRef.current] = forced;
-    }
-
-    rolesRef.current = assigned;
-    witnessesRef.current = [];
-    killsByPlayerRef.current = {};
-    botMotionsRef.current = {};
-    debugBotPathsRef.current = [];
-    botKillCdRef.current = {};
-
-    const tasksByPlayer: Record<string, AssignedTask[]> = {};
-    let totalTasks = 0;
-
-    const updatedPlayers = prev.players.map((p, idx) => {
-      const tasks = pickTasksForPlayer(prev.rules.mapId, prev.rules.taskCount);
-      tasksByPlayer[p.id] = tasks;
-      // Global progress counts every player's personal assigned tasks (N × playerCount)
-      totalTasks += tasks.length;
-      const angle = Math.PI / 2 + (idx / Math.max(1, prev.players.length)) * Math.PI * 2;
-      const sx = map.spawnCenter.x + Math.cos(angle) * 1.35;
-      const sz = map.spawnCenter.z + Math.sin(angle) * 1.35;
-      if (p.isBot) {
-        botMotionsRef.current[p.id] = createBotMotionState(p.id, sx, sz);
-      }
+  return players.map((p, idx) => {
+    if (p.isHost && hostEditingBoard) {
       return {
         ...p,
-        alive: true,
-        editingBoard: false,
-        x: sx,
-        z: sz,
-        yaw: 0,
+        x: 740,
+        y: LOBBY_ROOM_BOUNDS.minY + 6,
+        facing: 1,
         moving: false,
-        tasksCompleted: 0,
-        tasksTotal: tasks.length,
-        bubbleText: undefined,
-        history: [map.meetingRoomName],
+        editingBoard: true,
       };
-    });
-    allTasksRef.current = tasksByPlayer;
-
-    const localR = assigned[myIdRef.current] ?? 'student';
-    const localAllyIds = isWolfRole(localR)
-      ? updatedPlayers.filter((x) => x.id !== myIdRef.current && isWolfRole(assigned[x.id])).map((x) => x.id)
-      : [];
-    const localAllyNames = updatedPlayers
-      .filter((x) => localAllyIds.includes(x.id))
-      .map((x) => x.name);
-
-    setMyRole(localR);
-    setMyAllies(localAllyIds);
-    setMyTasks(tasksByPlayer[myIdRef.current] ?? []);
-    setMyPhotos([]);
-    setAllPhotos([]);
-    setSeerReports([]);
-    setEditingBoard(false);
-    setActiveTask(null);
-    setKillCooldown(12);
-    setRoleCooldown(4);
-    setSabotageCooldown(10);
-
-    // Show 3.5-second Role Reveal cut-in
-    setRoleReveal({ role: localR, allyNames: localAllyNames });
-    if (roleRevealTimerRef.current !== null) window.clearTimeout(roleRevealTimerRef.current);
-    roleRevealTimerRef.current = window.setTimeout(() => {
-      setRoleReveal(null);
-      roleRevealTimerRef.current = null;
-    }, 3500);
-
-    // Send private roles to online clients (NEVER in public broadcast!)
-    if (!isSoloRef.current) {
-      for (const p of updatedPlayers) {
-        if (p.id === myIdRef.current || p.isBot) continue;
-        const r = assigned[p.id];
-        const allies = isWolfRole(r)
-          ? updatedPlayers.filter((x) => x.id !== p.id && isWolfRole(assigned[x.id])).map((x) => x.id)
-          : [];
-        netRef.current?.sendToClient(p.id, {
-          type: 'role_assign',
-          role: r,
-          tasks: tasksByPlayer[p.id],
-          allies,
-        });
-      }
     }
 
-    schoolAudio.playSchoolChime(true);
-    commitState((cur) => ({
-      ...cur,
-      screen: 'playing',
-      countdown: null,
-      players: updatedPlayers,
-      victims: [],
-      sabotage: null,
-      meeting: null,
-      result: null,
-      dayNumber: 1,
-      emergencyUsesLeft: 2,
-      phaseLabel: '文化祭・自由行動',
-      taskProgressDone: 0,
-      taskProgressTotal: totalTasks,
-      chat: [
-        {
-          id: `sys_${Date.now()}`,
-          senderId: 'system',
-          senderName: 'システム',
-          text: '文化祭モード開始！いつでもイタズラ（反省文100枚）に気をつけてタスクを完了させましょう。',
-          timestamp: Date.now(),
-          system: true,
-        },
-      ],
-    }));
-  }, [commitState]);
+    const innerCount = Math.min(8, players.length);
+    let x = cx;
+    let y = cy;
+    if (idx < innerCount) {
+      const angle = (idx / Math.max(1, innerCount)) * Math.PI * 2 - Math.PI / 2;
+      const rx = innerCount <= 4 ? 156 : 216;
+      const ry = innerCount <= 4 ? 76 : 104;
+      x = cx + Math.cos(angle) * rx;
+      y = cy + Math.sin(angle) * ry;
+    } else {
+      const outerIdx = idx - innerCount;
+      const outerTotal = Math.max(1, players.length - innerCount);
+      const angle = (outerIdx / outerTotal) * Math.PI * 2 - Math.PI / 2 + Math.PI / outerTotal;
+      x = cx + Math.cos(angle) * 344;
+      y = cy + Math.sin(angle) * 146;
+    }
 
-  const startMeetingHost = useCallback(
-    (
-      reason: 'emergency' | 'report',
-      callerName: string,
-      opts?: { victimId?: string; victimName?: string; victimRoom?: string }
-    ) => {
-      if (syncRef.current.screen === 'meeting' || syncRef.current.screen === 'gameover') return;
-      schoolAudio.playEmergencyBell();
-      setActiveTask(null);
+    return {
+      ...p,
+      x: Math.max(safeMinX, Math.min(safeMaxX, Math.round(x))),
+      y: Math.max(safeMinY, Math.min(safeMaxY, Math.round(y))),
+      facing: x < cx ? 1 : -1,
+      moving: false,
+      editingBoard: false,
+    };
+  });
+}
 
-      commitState((prev) => ({
-        ...prev,
-        screen: 'meeting',
-        sabotage: null,
-        victims: prev.victims.map((v) =>
-          v.id === opts?.victimId || reason === 'emergency' ? { ...v, reported: true } : v
-        ),
-        meeting: {
-          reason,
-          callerName,
-          victimName: opts?.victimName,
-          victimRoom: opts?.victimRoom,
-          phase: 'discuss',
-          remainingSec: 32,
-          votes: {},
-          ejectedId: null,
-          ejectedName: null,
-          ejectedWasWolf: null,
-          ejectedRole: null,
-          showRoleOnEject: true,
-          tie: false,
-          submittedPhotos: [],
-        },
-      }));
+function buildSoloPlayers(host: PlayerState, maxPlayers: number): PlayerState[] {
+  const targetBots = Math.max(0, Math.min(CPU_PERSONALITIES.length, maxPlayers - 1));
+  const bots: PlayerState[] = CPU_PERSONALITIES.slice(0, targetBots).map((npc) => ({
+    id: npc.id,
+    name: npc.name,
+    isHost: false,
+    isBot: true,
+    toneLabel: npc.toneLabel,
+    appearance: { ...npc.appearance },
+    x: 740,
+    y: 540,
+    facing: 1,
+    moving: false,
+    editingBoard: false,
+    alive: true,
+    connected: true,
+  }));
+  return layoutPlayersInLobby([host, ...bots], host.editingBoard);
+}
 
-      // Trigger staggered Japanese AI NPC testimonies during meeting
-      if (isSoloRef.current) {
-        const aliveBots = syncRef.current.players.filter((p) => p.isBot && p.alive);
-        const wolfIds = Object.entries(rolesRef.current)
-          .filter(([, r]) => isWolfRole(r))
-          .map(([id]) => id);
-        aliveBots.slice(0, 4).forEach((bot, idx) => {
-          window.setTimeout(() => {
-            if (syncRef.current.screen !== 'meeting') return;
-            const line = generateBotTestimony({
-              bot,
-              botRole: rolesRef.current[bot.id] ?? 'student',
-              witnesses: witnessesRef.current,
-              alivePlayers: syncRef.current.players.filter((p) => p.alive),
-              mapId: syncRef.current.rules.mapId,
-              difficulty: settingsRef.current.cpuDifficulty ?? 'normal',
-              photos: syncRef.current.meeting?.submittedPhotos ?? [],
-              wolfAllies: wolfIds,
-            });
-            pushChat(bot.id, bot.name, line, { color: bot.appearance.color });
-          }, 1600 + idx * 2300);
-        });
-      }
-    },
-    [commitState, pushChat]
-  );
+const SOLO_REPLIES: Record<string, string[]> = {
+  丁寧: ['了解しました。よろしくお願いします。', '確認しました、準備バッチリです。'],
+  元気: ['よっしゃー！今日も楽しみだね！', 'おー、任せて！'],
+  クール: ['…了解。静かに始めよう。', '問題ない。いつでもいいよ。'],
+  おっとり: ['は〜い、のんびり頑張ろうね。', 'お茶でも飲んでから始めよっか。'],
+  優等生: ['ルール確認済みです。規律正しく進めましょう。', '時間厳守でいきましょう。'],
+  文系: ['…なんだか小説の始まりみたいな夕方ですね。', '記録はちゃんと取っておきましょう。'],
+  関西弁: ['おお、ええやん！準備OKやで！', 'ほな、ぼちぼちいこか〜！'],
+};
 
-  const performKillHost = useCallback(
-    (killerId: string, targetId: string, validateDistance = false) => {
-      const cur = syncRef.current;
-      const killer = cur.players.find((p) => p.id === killerId && p.alive);
-      const target = cur.players.find((p) => p.id === targetId && p.alive);
-      if (!killer || !target || killerId === targetId) return;
-      if (!isWolfRole(rolesRef.current[killerId])) return;
-      if (validateDistance && Math.hypot(killer.x - target.x, killer.z - target.z) > 4.2) return;
+function createInitialState(): PublicSyncState {
+  return {
+    screen: 'title',
+    roomCode: '',
+    isSolo: true,
+    rules: defaultRules(),
+    players: [],
+    countdown: null,
+    chat: [],
+    phaseNote: '',
+  };
+}
 
-      killsByPlayerRef.current[killerId] = (killsByPlayerRef.current[killerId] ?? 0) + 1;
-      const roomName = getRoomNameAt(MAPS[cur.rules.mapId], target.x, target.z);
-      const victim = {
-        id: `vic_${Date.now()}_${target.id}`,
-        playerId: target.id,
-        playerName: target.name,
-        color: target.appearance.color,
-        x: target.x,
-        z: target.z,
-        roomName,
-        reported: false,
-        createdAt: Date.now(),
-      };
-      for (const b of cur.players) {
-        if (!b.isBot || !b.alive || b.id === killerId || b.id === targetId) continue;
-        if (Math.hypot(b.x - target.x, b.z - target.z) < 8.5) {
-          witnessesRef.current.push({
-            time: Date.now(),
-            observerId: b.id,
-            targetId: killer.id,
-            targetName: killer.name,
-            roomName,
-            suspicious: true,
-          });
-        }
-      }
+export function App() {
+  const [syncState, setSyncState] = useState<PublicSyncState>(() => createInitialState());
+  const [localPlayerId, setLocalPlayerId] = useState('local-host');
+  const [editingBoard, setEditingBoard] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [titleError, setTitleError] = useState<string | null>(null);
+  const [hostLost, setHostLost] = useState(false);
+  const [phaseReadyModal, setPhaseReadyModal] = useState<{
+    role: RoleId;
+    participantCount: number;
+  } | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
 
-      if (targetId === myIdRef.current || killerId === myIdRef.current) {
-        schoolAudio.playKill();
-      }
-      commitState((prev) => {
-        const next: PublicSyncState = {
-          ...prev,
-          players: prev.players.map((p) => (p.id === targetId ? { ...p, alive: false } : p)),
-          victims: [...prev.victims, victim],
-        };
-        window.setTimeout(() => finalizeGameIfWon(next), 300);
-        return next;
-      });
-    },
-    [commitState, finalizeGameIfWon]
-  );
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rendererRef = useRef<LobbyClassroomRenderer | null>(null);
+  const netRef = useRef<PeerNetwork | null>(null);
+  const syncRef = useRef<PublicSyncState>(syncState);
+  const editingBoardRef = useRef(editingBoard);
+  const countdownTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const botReplyTimerRef = useRef<number | null>(null);
 
-  const setPlayerCarryHost = useCallback(
-    (playerId: string, visualId: CarryVisualId | null) => {
-      commitState((prev) => ({
-        ...prev,
-        players: prev.players.map((p) =>
-          p.id === playerId ? { ...p, carryingVisualId: visualId } : p
-        ),
-      }));
-    },
-    [commitState]
-  );
+  useEffect(() => {
+    syncRef.current = syncState;
+    document.body.dataset.state = syncState.screen;
+  }, [syncState]);
 
-  const completeTaskHost = useCallback(
-    (playerId: string, spotId: string) => {
-      const list = allTasksRef.current[playerId];
-      if (!list) return;
-      const t = list.find((x) => x.spotId === spotId);
-      if (!t || t.completed) return;
-      t.completed = true;
-      if (t.isCarry) t.carryStage = 'done';
+  useEffect(() => {
+    editingBoardRef.current = editingBoard;
+  }, [editingBoard]);
 
-      const stillCarrying =
-        list.find((x) => !x.completed && x.isCarry && (x.carryStage === 'midway' || x.carryStage === 'dropoff'))
-          ?.carryVisualId ?? null;
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
 
-      if (playerId === myIdRef.current) {
-        setMyTasks([...list]);
-        if (!stillCarrying) setCarryShock(0);
-      }
+  const clearCountdownTimer = useCallback(() => {
+    if (countdownTimerRef.current !== null) {
+      window.clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+  }, []);
 
-      commitState((prev) => {
-        const next: PublicSyncState = {
-          ...prev,
-          players: prev.players.map((p) =>
-            p.id === playerId
-              ? { ...p, tasksCompleted: p.tasksCompleted + 1, carryingVisualId: stillCarrying }
-              : p
-          ),
-          taskProgressDone: prev.taskProgressDone + 1,
-        };
-        window.setTimeout(() => finalizeGameIfWon(next), 150);
-        return next;
-      });
-    },
-    [commitState, finalizeGameIfWon]
-  );
+  const commitAndBroadcast = useCallback((next: PublicSyncState) => {
+    syncRef.current = next;
+    setSyncState(next);
+    const net = netRef.current;
+    if (net && net.isHost && !net.isSolo) {
+      net.broadcastState(next);
+    }
+  }, []);
 
-  const advanceTaskStageHost = useCallback(
-    (playerId: string, spotId: string, nextStage: CarryStage) => {
-      if (nextStage === 'done') {
-        completeTaskHost(playerId, spotId);
-        return;
-      }
-      const list = allTasksRef.current[playerId];
-      if (!list) return;
-      const t = list.find((x) => x.spotId === spotId);
-      if (!t || t.completed) return;
-      t.carryStage = nextStage;
-      if (playerId === myIdRef.current) {
-        setMyTasks([...list]);
-      }
-      setPlayerCarryHost(playerId, t.carryVisualId ?? null);
-    },
-    [completeTaskHost, setPlayerCarryHost]
-  );
-
-  const triggerSabotageHost = useCallback(
-    (sabType: SabotageType) => {
-      const cur = syncRef.current;
-      if (cur.sabotage) return;
-      const map = MAPS[cur.rules.mapId];
-      let sab: ActiveSabotage;
-      if (sabType === 'blackout') {
-        schoolAudio.playBlackout();
-        const spot = map.sabotageFixes.find((s) => s.type === 'blackout')!;
-        sab = {
-          type: 'blackout',
-          label: 'ブレーカー落ち（停電）！配電盤を復旧せよ',
-          remainingSec: 999,
-          totalSec: 999,
-          fixedSpotIds: [],
-          requiredSpotIds: [spot.id],
-        };
-      } else if (sabType === 'alarm') {
-        schoolAudio.playEmergencyBell();
-        const spots = map.sabotageFixes.filter((s) => s.type === 'alarm').map((s) => s.id);
-        sab = {
-          type: 'alarm',
-          label: '非常ベル・放送ジャック！2か所停止せよ',
-          remainingSec: 45,
-          totalSec: 45,
-          fixedSpotIds: [],
-          requiredSpotIds: spots,
-        };
-      } else if (sabType === 'door_lock') {
-        schoolAudio.playBlackout();
-        sab = {
-          type: 'door_lock',
-          label: '扉がカギ締めされた！（しばらく待機）',
-          remainingSec: 12,
-          totalSec: 12,
-          fixedSpotIds: [],
-          requiredSpotIds: [],
-          lockedDoorIds: map.doors.slice(0, 2).map((d) => d.id),
-        };
-      } else {
-        schoolAudio.playChalk();
-        const spot = map.sabotageFixes.find((s) => s.type === 'chalk_fog')!;
-        sab = {
-          type: 'chalk_fog',
-          label: 'チョーク粉散乱！緊急会議ロック中',
-          remainingSec: 999,
-          totalSec: 999,
-          fixedSpotIds: [],
-          requiredSpotIds: [spot.id],
-        };
-      }
-      commitState((prev) => ({ ...prev, sabotage: sab }));
-    },
-    [commitState]
-  );
-
-  const fixSabotageHost = useCallback(
-    (spotId: string) => {
-      commitState((prev) => {
-        if (!prev.sabotage) return prev;
-        if (prev.sabotage.fixedSpotIds.includes(spotId)) return prev;
-        const fixed = [...prev.sabotage.fixedSpotIds, spotId];
-        const done = prev.sabotage.requiredSpotIds.every((id) => fixed.includes(id));
-        if (done) schoolAudio.playSabotageFix();
-        return {
-          ...prev,
-          sabotage: done ? null : { ...prev.sabotage, fixedSpotIds: fixed },
-        };
-      });
-    },
-    [commitState]
-  );
-
-
-  // ---------- PeerJS Message Handlers ----------
   const handleHostMessage = useCallback(
     (peerId: string, msg: NetMessage) => {
-      if (!isHostRef.current) return;
       const cur = syncRef.current;
+      if (cur.screen !== 'lobby') return;
+
       if (msg.type === 'join_request') {
-        if (cur.screen !== 'lobby' || cur.players.length >= cur.rules.maxPlayers) {
-          netRef.current?.sendToClient(peerId, { type: 'join_reject', reason: '満員かゲーム進行中です。' });
+        if (cur.players.length >= cur.rules.maxPlayers) {
+          netRef.current?.sendToClient(peerId, {
+            type: 'join_reject',
+            reason: '満員のため入室できませんでした。',
+          });
           return;
         }
-        const newP: PlayerState = {
+        const safeName = msg.name.trim().slice(0, 12) || '転校生';
+        const existing = cur.players.filter((p) => p.id !== peerId);
+        const joined: PlayerState = {
           id: peerId,
-          name: msg.name.slice(0, 12) || '生徒',
+          name: safeName,
           isHost: false,
           isBot: false,
-          appearance: msg.appearance ?? makeBotAppearance(cur.players.length),
-          x: (Math.random() - 0.5) * 3.5,
-          y: 0,
-          z: 1.5,
-          yaw: Math.PI,
+          appearance: msg.appearance,
+          x: 740,
+          y: 540,
+          facing: 1,
           moving: false,
           editingBoard: false,
           alive: true,
           connected: true,
-          tasksCompleted: 0,
-          tasksTotal: 0,
         };
-        commitState((prev) => ({
-          ...prev,
-          players: [...prev.players.filter((p) => p.id !== peerId), newP],
-        }));
-        pushChat('system', 'システム', `${newP.name} が入室しました。`, { system: true });
-      } else if (msg.type === 'player_move') {
-        commitState((prev) => ({
-          ...prev,
-          players: prev.players.map((p) =>
-            p.id === peerId
-              ? { ...p, x: msg.x, z: msg.z, yaw: msg.yaw, moving: msg.moving, editingBoard: msg.editingBoard }
-              : p
-          ),
-        }));
-      } else if (msg.type === 'chat_send') {
-        const sender = cur.players.find((p) => p.id === peerId);
-        if (sender) {
-          pushChat(peerId, sender.name, msg.text.slice(0, 100), {
-            color: sender.appearance.color,
-            ghostOnly: !sender.alive,
-          });
-        }
-      } else if (msg.type === 'task_done') {
-        completeTaskHost(peerId, msg.spotId);
-      } else if (msg.type === 'task_stage') {
-        advanceTaskStageHost(peerId, msg.spotId, msg.stage);
-      } else if (msg.type === 'player_carry') {
-        setPlayerCarryHost(peerId, msg.carryingVisualId);
-      } else if (msg.type === 'action_kill') {
-        performKillHost(peerId, msg.targetId, true);
-      } else if (msg.type === 'action_report') {
-        if (cur.sabotage?.type === 'chalk_fog') return;
-        const v = cur.victims.find((x) => x.id === msg.victimId && !x.reported);
-        const caller = cur.players.find((p) => p.id === peerId && p.alive);
-        if (v && caller) {
-          startMeetingHost('report', caller.name, { victimId: v.id, victimName: v.playerName, victimRoom: v.roomName });
-        }
-      } else if (msg.type === 'action_emergency') {
-        const caller = cur.players.find((p) => p.id === peerId && p.alive);
-        if (caller && cur.sabotage?.type !== 'chalk_fog' && (cur.emergencyUsesLeft ?? 2) > 0) {
-          commitState((prev) => ({
-            ...prev,
-            emergencyUsesLeft: Math.max(0, (prev.emergencyUsesLeft ?? 2) - 1),
-          }));
-          startMeetingHost('emergency', caller.name);
-        }
-      } else if (msg.type === 'action_sabotage') {
-        if (isWolfRole(rolesRef.current[peerId])) triggerSabotageHost(msg.sabotageType);
-      } else if (msg.type === 'action_fix_sabotage') {
-        fixSabotageHost(msg.spotId);
-      } else if (msg.type === 'action_seer') {
-        if (rolesRef.current[peerId] !== 'seer') return;
-        const target = cur.players.find((p) => p.id === msg.targetId);
-        if (target) {
-          netRef.current?.sendToClient(peerId, {
-            type: 'seer_result',
-            report: {
-              targetId: target.id,
-              targetName: target.name,
-              isWolf: isWolfRole(rolesRef.current[target.id]),
-              dayOrPhase: `${cur.dayNumber}日目`,
-            },
-          });
-        }
-      } else if (msg.type === 'action_vote' && cur.meeting) {
-        const voter = cur.players.find((p) => p.id === peerId && p.alive);
-        if (!voter) return;
-        commitState((prev) =>
-          prev.meeting
-            ? { ...prev, meeting: { ...prev.meeting, votes: { ...prev.meeting.votes, [peerId]: msg.targetId } } }
-            : prev
+        const nextPlayers = layoutPlayersInLobby([...existing, joined], editingBoardRef.current);
+        const next: PublicSyncState = {
+          ...cur,
+          players: nextPlayers,
+          chat: [...cur.chat, makeSystemMessage(`${safeName} さんが教室に入りました。`)].slice(-50),
+        };
+        commitAndBroadcast(next);
+        schoolAudio.playTap();
+        return;
+      }
+
+      if (msg.type === 'appearance_update') {
+        const nextPlayers = cur.players.map((p) =>
+          p.id === peerId ? { ...p, appearance: msg.appearance } : p
         );
-      } else if (msg.type === 'action_submit_photo' && cur.meeting) {
-        if (cur.meeting.submittedPhotos.length >= 2) return;
-        commitState((prev) =>
-          prev.meeting
+        commitAndBroadcast({ ...cur, players: nextPlayers });
+        return;
+      }
+
+      if (msg.type === 'player_move') {
+        const nextPlayers = cur.players.map((p) =>
+          p.id === peerId
             ? {
-                ...prev,
-                meeting: {
-                  ...prev.meeting,
-                  submittedPhotos: [...prev.meeting.submittedPhotos, { ...msg.photo, submitted: true }],
-                },
+                ...p,
+                x: msg.x,
+                y: msg.y,
+                facing: msg.facing,
+                moving: msg.moving,
+                editingBoard: msg.editingBoard,
               }
-            : prev
+            : p
         );
+        commitAndBroadcast({ ...cur, players: nextPlayers });
+        return;
+      }
+
+      if (msg.type === 'chat_send') {
+        const sender = cur.players.find((p) => p.id === peerId);
+        if (!sender) return;
+        const clean = msg.text.trim().slice(0, 80);
+        if (!clean) return;
+        const until = Date.now() + 5000;
+        const chatMsg: ChatMessage = {
+          id: makeMessageId(),
+          senderId: sender.id,
+          senderName: sender.name,
+          senderColor: sender.appearance.color,
+          text: clean,
+          timestamp: Date.now(),
+        };
+        const nextPlayers = cur.players.map((p) =>
+          p.id === peerId ? { ...p, bubbleText: clean, bubbleUntil: until } : p
+        );
+        commitAndBroadcast({
+          ...cur,
+          players: nextPlayers,
+          chat: [...cur.chat, chatMsg].slice(-50),
+        });
       }
     },
-    [commitState, completeTaskHost, fixSabotageHost, performKillHost, pushChat, startMeetingHost, triggerSabotageHost]
+    [commitAndBroadcast]
+  );
+
+  const handleClientMessage = useCallback(
+    (msg: NetMessage) => {
+      if (msg.type === 'state_sync') {
+        setSyncState(msg.state);
+        syncRef.current = msg.state;
+        if (msg.state.countdown === 0) {
+          schoolAudio.playCountdownTick(true);
+        } else if (msg.state.countdown !== null && msg.state.countdown > 0) {
+          schoolAudio.playCountdownTick(false);
+        }
+        return;
+      }
+      if (msg.type === 'join_reject') {
+        setTitleError(msg.reason);
+        schoolAudio.playError();
+        netRef.current?.destroy();
+        setSyncState(createInitialState());
+        return;
+      }
+      if (msg.type === 'role_assign') {
+        setPhaseReadyModal({
+          role: msg.packet.role,
+          participantCount: syncRef.current.players.length,
+        });
+      }
+    },
+    []
+  );
+
+  const handlePeerLeave = useCallback(
+    (peerId: string) => {
+      const cur = syncRef.current;
+      const leaving = cur.players.find((p) => p.id === peerId);
+      if (!leaving) return;
+      const remaining = layoutPlayersInLobby(
+        cur.players.filter((p) => p.id !== peerId),
+        editingBoardRef.current
+      );
+      const next: PublicSyncState = {
+        ...cur,
+        players: remaining,
+        chat: [...cur.chat, makeSystemMessage(`${leaving.name} さんが退出しました。`)].slice(-50),
+      };
+      commitAndBroadcast(next);
+    },
+    [commitAndBroadcast]
   );
 
   // Initialize PeerNetwork once
   useEffect(() => {
     const net = new PeerNetwork({
       onHostMessage: handleHostMessage,
-      onClientMessage: (msg) => {
-        if (msg.type === 'state_sync') {
-          setSyncState(msg.state);
-          syncRef.current = msg.state;
-        } else if (msg.type === 'role_assign') {
-          setMyRole(msg.role);
-          setMyAllies(msg.allies);
-          setMyTasks(msg.tasks);
-          setMyPhotos([]);
-          setSeerReports([]);
-          setRoleReveal({
-            role: msg.role,
-            allyNames: syncRef.current.players
-              .filter((p) => msg.allies.includes(p.id))
-              .map((p) => p.name),
-          });
-          if (roleRevealTimerRef.current !== null) window.clearTimeout(roleRevealTimerRef.current);
-          roleRevealTimerRef.current = window.setTimeout(() => {
-            setRoleReveal(null);
-            roleRevealTimerRef.current = null;
-          }, 3500);
-        } else if (msg.type === 'seer_result') {
-          setSeerReports((prev) => [...prev, msg.report]);
-        } else if (msg.type === 'join_reject') {
-          setConnectError(msg.reason);
-        }
-      },
-      onPeerLeave: (peerId) => {
-        const cur = syncRef.current;
-        const left = cur.players.find((p) => p.id === peerId);
-        if (!left) return;
-        pushChat('system', 'システム', `${left.name} が退出しました。`, { system: true });
-        commitState((prev) => ({
-          ...prev,
-          players: prev.players.filter((p) => p.id !== peerId),
-        }));
-      },
+      onClientMessage: handleClientMessage,
+      onPeerLeave: handlePeerLeave,
       onHostLost: () => {
-        setHostLostModal(true);
+        clearCountdownTimer();
+        setHostLost(true);
+        schoolAudio.playError();
       },
       onError: (msg) => {
-        setConnectError(msg);
+        showToast(msg);
       },
     });
     netRef.current = net;
-    return () => net.destroy();
-  }, [commitState, handleHostMessage, pushChat]);
 
-  // ---------- Host Tick: Cooldowns, Timers, Sabotage, Meeting, AI Bots ----------
-  useEffect(() => {
-    const interval = window.setInterval(() => {
-      setKillCooldown((c) => (c > 0 ? Math.max(0, c - 0.5) : 0));
-      setRoleCooldown((c) => (c > 0 ? Math.max(0, c - 0.5) : 0));
-      setSabotageCooldown((c) => (c > 0 ? Math.max(0, c - 0.5) : 0));
-
-      if (!isHostRef.current) return;
-      const cur = syncRef.current;
-
-      // Playing loop
-      if (cur.screen === 'playing') {
-        const map = MAPS[cur.rules.mapId];
-        let nextSab = cur.sabotage;
-        if (nextSab && nextSab.remainingSec < 900) {
-          const rem = nextSab.remainingSec - 0.5;
-          if (rem <= 0) {
-            if (nextSab.type === 'alarm') {
-              finalizeGameIfWon(cur, true);
-              return;
-            }
-            nextSab = null;
-          } else {
-            nextSab = { ...nextSab, remainingSec: rem };
-          }
-        }
-
-        // Smooth BFS Steering AI for all NPC bots (uses formal emergency button + wall colliders!)
-        const activeColliders = getMapAllColliders(map, nextSab?.lockedDoorIds ?? []);
-        const actorPosList = cur.players.filter((x) => x.alive).map((x) => ({ id: x.id, x: x.x, z: x.z }));
-        const nextDebugPaths: DebugBotPath[] = [];
-        const wpById = new Map(map.waypoints.map((w) => [w.id, w]));
-
-        const nextPlayers = cur.players.map((p) => {
-          if (!p.isBot || !p.alive) return p;
-          let motion = botMotionsRef.current[p.id];
-          if (!motion) {
-            motion = createBotMotionState(p.id, p.x, p.z);
-            botMotionsRef.current[p.id] = motion;
-          }
-          const steered = stepBotSteering({
-            bot: p,
-            motion,
-            map,
-            colliders: activeColliders,
-            otherActors: actorPosList,
-            dt: 0.5,
-          });
-
-          // Track debug path polyline for visualizer overlay
-          const pts: Array<{ x: number; z: number }> = [{ x: steered.x, z: steered.z }];
-          for (const wid of motion.path) {
-            const w = wpById.get(wid);
-            if (w) pts.push({ x: w.x, z: w.z });
-          }
-          nextDebugPaths.push({ id: p.id, points: pts });
-
-          // Record casual sightings for realistic meeting testimony
-          if (Math.random() < 0.08) {
-            const seen = cur.players.find(
-              (other) => other.id !== p.id && other.alive && Math.hypot(other.x - steered.x, other.z - steered.z) < 6.0
-            );
-            if (seen) {
-              witnessesRef.current.push({
-                time: Date.now(),
-                observerId: p.id,
-                targetId: seen.id,
-                targetName: seen.name,
-                roomName: getRoomNameAt(map, steered.x, steered.z),
-              });
-              if (witnessesRef.current.length > 60) witnessesRef.current.shift();
-            }
-          }
-
-          return {
-            ...p,
-            x: steered.x,
-            z: steered.z,
-            yaw: steered.yaw,
-            moving: steered.moving,
-            history: steered.arrivedGoal
-              ? [...(p.history ?? []).slice(-3), getRoomNameAt(map, steered.x, steered.z)]
-              : p.history,
-          };
-        });
-        debugBotPathsRef.current = nextDebugPaths;
-
-        // AI wolf kill attempt (unified realtime mode)
-        for (const b of nextPlayers) {
-          if (!b.isBot || !b.alive || !isWolfRole(rolesRef.current[b.id])) continue;
-          const cd = (botKillCdRef.current[b.id] ?? 18) - 0.5;
-          botKillCdRef.current[b.id] = cd;
-          if (cd <= 0) {
-            const victim = nextPlayers.find(
-              (t) =>
-                t.alive &&
-                t.id !== b.id &&
-                !isWolfRole(rolesRef.current[t.id]) &&
-                Math.hypot(t.x - b.x, t.z - b.z) < 2.6
-            );
-            if (victim) {
-              botKillCdRef.current[b.id] = 24;
-              performKillHost(b.id, victim.id);
-              return;
-            }
-          }
-        }
-
-        commitState((prev) => ({
-          ...prev,
-          players: nextPlayers,
-          sabotage: nextSab,
-        }));
-      }
-
-      // Meeting timer & tally
-      if (cur.screen === 'meeting' && cur.meeting) {
-        const m = cur.meeting;
-        const alivePlayers = cur.players.filter((p) => p.alive);
-        const rem = m.remainingSec - 0.5;
-
-        if (m.phase === 'discuss' || m.phase === 'vote') {
-          // AI bots vote during vote phase or when <= 18s left
-          const nextVotes = { ...m.votes };
-          if (m.phase === 'vote' || rem < 18) {
-            const wolfIds = Object.entries(rolesRef.current)
-              .filter(([, r]) => isWolfRole(r))
-              .map(([id]) => id);
-            for (const b of alivePlayers) {
-              if (b.isBot && !nextVotes[b.id] && Math.random() < 0.25) {
-                nextVotes[b.id] = pickBotVote({
-                  botId: b.id,
-                  botRole: rolesRef.current[b.id] ?? 'student',
-                  alivePlayers,
-                  witnesses: witnessesRef.current,
-                  difficulty: settingsRef.current.cpuDifficulty ?? 'normal',
-                  wolfAllies: wolfIds,
-                });
-              }
-            }
-          }
-          const allVoted = alivePlayers.every((p) => Boolean(nextVotes[p.id]));
-
-          if (allVoted || rem <= 0) {
-            const tallied = tallyVotes(nextVotes);
-            const ejected = tallied.ejectedId
-              ? cur.players.find((p) => p.id === tallied.ejectedId) ?? null
-              : null;
-            schoolAudio.playDrumRoll(0.85);
-            commitState((prev) =>
-              prev.meeting
-                ? {
-                    ...prev,
-                    meeting: {
-                      ...prev.meeting,
-                      phase: 'result',
-                      votes: nextVotes,
-                      remainingSec: 4.8,
-                      ejectedId: ejected?.id ?? null,
-                      ejectedName: ejected?.name ?? null,
-                      ejectedWasWolf: ejected ? isWolfRole(rolesRef.current[ejected.id]) : null,
-                      ejectedRole: ejected ? rolesRef.current[ejected.id] ?? 'student' : null,
-                      showRoleOnEject: true,
-                      tie: tallied.tie,
-                    },
-                    players: ejected
-                      ? prev.players.map((p) => (p.id === ejected.id ? { ...p, alive: false } : p))
-                      : prev.players,
-                  }
-                : prev
-            );
-          } else {
-            commitState((prev) =>
-              prev.meeting
-                ? {
-                    ...prev,
-                    meeting: {
-                      ...prev.meeting,
-                      phase: rem < 20 ? 'vote' : 'discuss',
-                      votes: nextVotes,
-                      remainingSec: rem,
-                    },
-                  }
-                : prev
-            );
-          }
-        } else if (m.phase === 'result') {
-          if (rem <= 0) {
-            if (finalizeGameIfWon(cur)) return;
-            const map = MAPS[cur.rules.mapId];
-            commitState((prev) => ({
-              ...prev,
-              screen: 'playing',
-              meeting: null,
-              dayNumber: prev.dayNumber + 1,
-              phaseLabel: '文化祭・自由行動',
-              players: prev.players.map((p, idx) => {
-                const a = Math.PI / 2 + (idx / Math.max(1, prev.players.length)) * Math.PI * 2;
-                return { ...p, x: map.spawnCenter.x + Math.cos(a) * 1.35, z: map.spawnCenter.z + Math.sin(a) * 1.35 };
-              }),
-            }));
-          } else {
-            commitState((prev) =>
-              prev.meeting ? { ...prev, meeting: { ...prev.meeting, remainingSec: rem } } : prev
-            );
-          }
-        }
-      }
-    }, 500);
-    return () => window.clearInterval(interval);
-  }, [commitState, finalizeGameIfWon, performKillHost]);
-
-  // ---------- Lobby 10-second countdown ----------
-  const stopCountdown = useCallback(() => {
-    if (countdownTimerRef.current !== null) {
-      window.clearInterval(countdownTimerRef.current);
-      countdownTimerRef.current = null;
-    }
-    commitState((prev) => ({ ...prev, countdown: null }));
-  }, [commitState]);
-
-  const startCountdown = useCallback(() => {
-    if (countdownTimerRef.current !== null) return;
-    setEditingBoard(false);
-    let t = 10;
-    schoolAudio.playCountdownTick(false);
-    commitState((prev) => ({ ...prev, countdown: t }));
-    countdownTimerRef.current = window.setInterval(() => {
-      t -= 1;
-      if (t <= 0) {
-        if (countdownTimerRef.current !== null) {
-          window.clearInterval(countdownTimerRef.current);
-          countdownTimerRef.current = null;
-        }
-        schoolAudio.playCountdownTick(true);
-        startMatchHost();
-      } else {
-        schoolAudio.playCountdownTick(false);
-        commitState((prev) => ({ ...prev, countdown: t }));
-      }
-    }, 1000);
-  }, [commitState, startMatchHost]);
-
-  // ---------- Proximity checks for contextual buttons ----------
-  const localPlayer = syncState.players.find((p) => p.id === myId);
-  const myAlive = localPlayer?.alive ?? true;
-  const activeMap = MAPS[syncState.rules.mapId];
-
-  const nearbyTask = useMemo(() => {
-    if (syncState.screen !== 'playing') return null;
-    return (
-      myTasks.find((t) => {
-        if (t.completed) return false;
-        const coord = getActiveTaskCoord(t);
-        return Math.hypot(coord.x - localPos.x, coord.z - localPos.z) < 2.8;
-      }) ?? null
-    );
-  }, [localPos.x, localPos.z, myTasks, syncState.screen]);
-
-  const nearbyFix = useMemo(() => {
-    if (syncState.screen !== 'playing' || !syncState.sabotage) return null;
-    for (const id of syncState.sabotage.requiredSpotIds) {
-      if (syncState.sabotage.fixedSpotIds.includes(id)) continue;
-      const spot = activeMap.sabotageFixes.find((s) => s.id === id);
-      if (spot && Math.hypot(spot.x - localPos.x, spot.z - localPos.z) < 2.8) return spot;
-    }
-    return null;
-  }, [activeMap.sabotageFixes, localPos.x, localPos.z, syncState.sabotage, syncState.screen]);
-
-  const nearbyVictim = useMemo(() => {
-    if (syncState.screen !== 'playing') return null;
-    return (
-      syncState.victims.find(
-        (v) => !v.reported && Math.hypot(v.x - localPos.x, v.z - localPos.z) < 3.4
-      ) ?? null
-    );
-  }, [localPos.x, localPos.z, syncState.screen, syncState.victims]);
-
-  const nearbyEmergency = useMemo(() => {
-    if (syncState.screen !== 'playing') return false;
-    return (
-      Math.hypot(activeMap.emergencyButton.x - localPos.x, activeMap.emergencyButton.z - localPos.z) <
-      EMERGENCY_INTERACT_RADIUS
-    );
-  }, [activeMap.emergencyButton.x, activeMap.emergencyButton.z, localPos.x, localPos.z, syncState.screen]);
-
-  const killTarget = useMemo(() => {
-    if (syncState.screen !== 'playing' || !myAlive || !isWolfRole(myRole)) return null;
-    return (
-      syncState.players.find(
-        (p) =>
-          p.alive &&
-          p.id !== myId &&
-          Math.hypot(p.x - localPos.x, p.z - localPos.z) < 3.0
-      ) ?? null
-    );
-  }, [localPos.x, localPos.z, myAlive, myId, myRole, syncState.players, syncState.screen]);
-
-  const roleTarget = useMemo(() => {
-    if (syncState.screen !== 'playing' || !myAlive) return null;
-    return (
-      syncState.players.find(
-        (p) => p.alive && p.id !== myId && Math.hypot(p.x - localPos.x, p.z - localPos.z) < 3.6
-      ) ?? null
-    );
-  }, [localPos.x, localPos.z, myAlive, myId, syncState.players, syncState.screen]);
-
-  // ---------- Action handlers ----------
-  const handleTriggerTask = useCallback(() => {
-    if (nearbyTask) setActiveTask(nearbyTask);
-  }, [nearbyTask]);
-
-  const handleCompleteTask = useCallback(
-    (spotId: string) => {
-      setActiveTask(null);
-      // Debug preview launcher tasks use `dbg_preview_` prefix and don't affect real progress
-      if (spotId.startsWith('dbg_preview_')) return;
-      if (isHostRef.current) {
-        completeTaskHost(myIdRef.current, spotId);
-      } else {
-        setMyTasks((prev) => prev.map((t) => (t.spotId === spotId ? { ...t, completed: true } : t)));
-        netRef.current?.sendToHost({ type: 'task_done', spotId });
-      }
-    },
-    [completeTaskHost]
-  );
-
-  const handleStageAdvance = useCallback(
-    (spotId: string, nextStage: CarryStage) => {
-      if (spotId.startsWith('dbg_preview_')) {
-        if (nextStage === 'done') {
-          setActiveTask(null);
-          setPlayerCarryHost(myIdRef.current, null);
-          setCarryShock(0);
-          return;
-        }
-        setActiveTask((prev) => {
-          if (!prev) return null;
-          setPlayerCarryHost(myIdRef.current, prev.carryVisualId ?? null);
-          return { ...prev, carryStage: nextStage };
-        });
-        return;
-      }
-      if (nextStage === 'done') {
-        handleCompleteTask(spotId);
-        return;
-      }
-      setActiveTask(null);
-      if (isHostRef.current) {
-        advanceTaskStageHost(myIdRef.current, spotId, nextStage);
-      } else {
-        setMyTasks((prev) => {
-          const next = prev.map((t) =>
-            t.spotId === spotId ? { ...t, carryStage: nextStage } : t
-          );
-          const item = next.find((t) => t.spotId === spotId);
-          if (item?.carryVisualId) {
-            netRef.current?.sendToHost({ type: 'player_carry', carryingVisualId: item.carryVisualId });
-          }
-          return next;
-        });
-        netRef.current?.sendToHost({ type: 'task_stage', spotId, stage: nextStage });
-      }
-    },
-    [advanceTaskStageHost, handleCompleteTask, setPlayerCarryHost]
-  );
-
-  const handleKill = useCallback(() => {
-    if (!killTarget || killCooldown > 0) return;
-    setKillCooldown(18);
-    if (isHostRef.current) performKillHost(myIdRef.current, killTarget.id);
-    else netRef.current?.sendToHost({ type: 'action_kill', targetId: killTarget.id });
-  }, [killCooldown, killTarget, performKillHost]);
-
-  const handleReport = useCallback(() => {
-    if (!nearbyVictim) return;
-    if (isHostRef.current) {
-      startMeetingHost('report', localPlayer?.name ?? '生徒', {
-        victimId: nearbyVictim.id,
-        victimName: nearbyVictim.playerName,
-        victimRoom: nearbyVictim.roomName,
-      });
-    } else {
-      netRef.current?.sendToHost({ type: 'action_report', victimId: nearbyVictim.id });
-    }
-  }, [localPlayer?.name, nearbyVictim, startMeetingHost]);
-
-  const handleEmergency = useCallback(() => {
-    if (!nearbyEmergency || syncState.sabotage?.type === 'chalk_fog') return;
-    if ((syncRef.current.emergencyUsesLeft ?? 2) <= 0) return;
-    if (isHostRef.current) {
-      commitState((prev) => ({
-        ...prev,
-        emergencyUsesLeft: Math.max(0, (prev.emergencyUsesLeft ?? 2) - 1),
-      }));
-      startMeetingHost('emergency', localPlayer?.name ?? '生徒');
-    } else {
-      netRef.current?.sendToHost({ type: 'action_emergency' });
-    }
-  }, [commitState, localPlayer?.name, nearbyEmergency, startMeetingHost, syncState.sabotage?.type]);
-
-  const handleRoleAction = useCallback(() => {
-    if (myRole === 'seer' && roleTarget && roleCooldown <= 0) {
-      setRoleCooldown(14);
-      if (isHostRef.current) {
-        const isW = isWolfRole(rolesRef.current[roleTarget.id]);
-        setSeerReports((prev) => [
-          ...prev,
-          {
-            targetId: roleTarget.id,
-            targetName: roleTarget.name,
-            isWolf: isW,
-            dayOrPhase: `${syncRef.current.dayNumber}日目`,
-          },
-        ]);
-        schoolAudio.playTaskComplete();
-      } else {
-        netRef.current?.sendToHost({ type: 'action_seer', targetId: roleTarget.id });
-      }
-    } else if (myRole === 'newspaper' && myPhotos.length < 3 && roleCooldown <= 0) {
-      setRoleCooldown(6);
-      const dataUrl = engineRef.current?.capturePhotoDataUrl() ?? '';
-      if (dataUrl) {
-        schoolAudio.playShutter();
-        setFlashWhite(true);
-        window.setTimeout(() => setFlashWhite(false), 160);
-        const ph: PhotoEvidence = {
-          id: `ph_${Date.now()}`,
-          photographerId: myIdRef.current,
-          photographerName: localPlayer?.name ?? '新聞部',
-          dataUrl,
-          location: localPos.roomName,
-          timeLabel: nowTimeStr(),
-          submitted: false,
-          filmNo: myPhotos.length + 1,
-        };
-        setMyPhotos((prev) => [...prev, ph]);
-        setAllPhotos((prev) => [...prev, ph]);
-      }
-    }
-  }, [localPlayer?.name, localPos.roomName, myPhotos.length, myRole, roleCooldown, roleTarget]);
-
-  const quickActionRef = useRef<(key: 'task' | 'report' | 'kill' | 'emergency' | 'photo') => void>(() => {});
-  quickActionRef.current = (key) => {
-    if (key === 'task') {
-      if (nearbyFix) {
-        if (isHostRef.current) fixSabotageHost(nearbyFix.id);
-        else netRef.current?.sendToHost({ type: 'action_fix_sabotage', spotId: nearbyFix.id });
-      } else {
-        handleTriggerTask();
-      }
-    } else if (key === 'report') handleReport();
-    else if (key === 'kill') handleKill();
-    else if (key === 'emergency') {
-      if (isWolfRole(myRole) && myAlive) {
-        setSabMenuSignal((n) => n + 1);
-      } else {
-        handleEmergency();
-      }
-    } else if (key === 'photo') handleRoleAction();
-  };
-
-  // ---------- Mount Three.js engine once ----------
-  useEffect(() => {
-    const el = mountRef.current;
-    if (!el) return;
-    const engine = new SchoolGameEngine(
-      el,
-      {
-        screen: syncRef.current.screen,
-        rules: syncRef.current.rules,
-        countdown: syncRef.current.countdown,
-        players: syncRef.current.players,
-        localPlayerId: myIdRef.current,
-        myTasks: [],
-        victims: [],
-        sabotage: null,
-        editingBlackboard: false,
-        cameraSensitivity: settings.cameraSensitivity,
-        allowMovement: false,
-      },
-      {
-        onLocalMove: (x, z, yaw, moving, roomName) => {
-          setLocalPos((prev) =>
-            Math.abs(prev.x - x) < 0.02 && Math.abs(prev.z - z) < 0.02 && prev.roomName === roomName
-              ? prev
-              : { x, z, roomName }
-          );
-          if (isHostRef.current) {
-            setSyncState((prev) => {
-              const updated = prev.players.map((p) =>
-                p.id === myIdRef.current
-                  ? { ...p, x, z, yaw, moving }
-                  : p
-              );
-              const next = { ...prev, players: updated };
-              syncRef.current = next;
-              if (!isSoloRef.current) netRef.current?.broadcastState(next);
-              return next;
-            });
-          } else {
-            netRef.current?.sendToHost({
-              type: 'player_move',
-              x,
-              z,
-              yaw,
-              moving,
-              editingBoard: false,
-            });
-          }
-        },
-        onLabelsUpdate: setLabels,
-        onQuickAction: (k) => quickActionRef.current(k),
-        onFaceViewChange: setFaceViewActive,
-        onToggleFullMap: () => setFullMapOpen((v) => !v),
-        onCarryBump: (intensity) => {
-          schoolAudio.playShockWarn();
-          setCarryShock((s) => Math.min(100, s + 20 + intensity * 26));
-        },
-      }
-    );
-    engineRef.current = engine;
     return () => {
-      engine.dispose();
-      engineRef.current = null;
+      clearCountdownTimer();
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      if (botReplyTimerRef.current !== null) window.clearTimeout(botReplyTimerRef.current);
+      net.notifyClosingAndDestroy();
+      netRef.current = null;
     };
+  }, [clearCountdownTimer, handleClientMessage, handleHostMessage, handlePeerLeave, showToast]);
+
+  // Mount isolated 2.5D classroom renderer when on lobby screen
+  useEffect(() => {
+    if (syncState.screen !== 'lobby' || !canvasRef.current) {
+      rendererRef.current?.dispose();
+      rendererRef.current = null;
+      return;
+    }
+
+    const renderer = new LobbyClassroomRenderer(canvasRef.current, {
+      rules: syncState.rules,
+      players: syncState.players,
+      localPlayerId,
+      editingBoard,
+      countdown: syncState.countdown,
+    });
+    rendererRef.current = renderer;
+
+    return () => {
+      renderer.dispose();
+      rendererRef.current = null;
+    };
+    // Re-create only when entering/leaving lobby screen
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncState.screen]);
+
+  // Push live state snapshots into the Canvas 2D renderer without re-mounting
+  useEffect(() => {
+    rendererRef.current?.updateSnapshot({
+      rules: syncState.rules,
+      players: syncState.players,
+      localPlayerId,
+      editingBoard,
+      countdown: syncState.countdown,
+    });
+  }, [syncState.rules, syncState.players, syncState.countdown, localPlayerId, editingBoard]);
+
+  const handleToggleMute = useCallback(() => {
+    setMuted((prev) => {
+      const next = !prev;
+      schoolAudio.setMuted(next);
+      if (!next) schoolAudio.playTap();
+      return next;
+    });
   }, []);
 
-  // Push snapshots into isolated 3D engine without remounting
-  useEffect(() => {
-    engineRef.current?.updateSnapshot({
-      screen: syncState.screen,
-      rules: syncState.rules,
-      countdown: syncState.countdown,
-      players: syncState.players,
-      localPlayerId: myId,
-      myTasks,
-      victims: syncState.victims,
-      sabotage: syncState.sabotage,
-      editingBlackboard: editingBoard,
-      cameraSensitivity: settings.cameraSensitivity,
-      allowMovement: (syncState.screen === 'lobby' || syncState.screen === 'playing') && !activeTask && !settingsOpen && !roleReveal,
-      isWolfLocal: isWolfRole(myRole),
-      debugVisualize,
-      debugBotPaths: debugVisualize ? debugBotPathsRef.current : undefined,
-    });
-  }, [activeTask, debugVisualize, editingBoard, myId, myRole, myTasks, roleReveal, settings.cameraSensitivity, settingsOpen, syncState]);
+  const handlePlaySolo = useCallback((name: string) => {
+    schoolAudio.unlock();
+    schoolAudio.playTap();
+    setTitleError(null);
+    setHostLost(false);
+    setPhaseReadyModal(null);
+    setEditingBoard(false);
 
-  // ---------- Entry Flows ----------
-  const handlePlaySolo = useCallback(
-    (name: string) => {
-      schoolAudio.unlock();
-      schoolAudio.playTap();
-      const code = netRef.current!.startSolo();
+    const net = netRef.current;
+    if (!net) return;
+    net.startSolo();
+    setLocalPlayerId(net.localPeerId);
+
+    const rules = defaultRules();
+    const host: PlayerState = {
+      id: net.localPeerId,
+      name,
+      isHost: true,
+      isBot: false,
+      appearance: { ...DEFAULT_PLAYER_APPEARANCE },
+      x: 740,
+      y: 540,
+      facing: 1,
+      moving: false,
+      editingBoard: false,
+      alive: true,
+      connected: true,
+    };
+
+    const next: PublicSyncState = {
+      screen: 'lobby',
+      roomCode: '',
+      isSolo: true,
+      rules,
+      players: buildSoloPlayers(host, rules.maxPlayers),
+      countdown: null,
+      chat: [makeSystemMessage('ソロプレイを開始しました。黒板からルールを調整できます。')],
+      phaseNote: 'Phase 1',
+    };
+    syncRef.current = next;
+    setSyncState(next);
+    schoolAudio.playSchoolChime(true);
+  }, []);
+
+  const handleCreateRoom = useCallback(async (name: string) => {
+    schoolAudio.unlock();
+    schoolAudio.playTap();
+    setTitleError(null);
+    setHostLost(false);
+    setPhaseReadyModal(null);
+    setEditingBoard(false);
+    setBusy(true);
+
+    try {
+      const net = netRef.current;
+      if (!net) return;
+      const code = await net.hostRoom();
+      setLocalPlayerId(net.localPeerId);
+
       const rules = defaultRules();
-      const hostP: PlayerState = {
-        id: 'local-host',
+      const host: PlayerState = {
+        id: net.localPeerId,
         name,
         isHost: true,
         isBot: false,
-        appearance: makeBotAppearance(0),
-        x: 0,
-        y: 0,
-        z: 3.9,
-        yaw: Math.PI,
+        appearance: { ...DEFAULT_PLAYER_APPEARANCE },
+        x: 740,
+        y: 540,
+        facing: 1,
         moving: false,
         editingBoard: false,
         alive: true,
         connected: true,
-        tasksCompleted: 0,
-        tasksTotal: 0,
       };
-      setIsHost(true);
-      isHostRef.current = true;
-      setIsSolo(true);
-      isSoloRef.current = true;
-      setMyId('local-host');
-      myIdRef.current = 'local-host';
-      setEditingBoard(false);
-      setConnectError(null);
-      commitState(() => ({
-        ...makeInitialState(),
+      const next: PublicSyncState = {
         screen: 'lobby',
         roomCode: code,
+        isSolo: false,
         rules,
-        players: fillBotsIfSolo([hostP], rules.maxPlayers),
-        chat: [
-          {
-            id: `welcome_${Date.now()}`,
-            senderId: 'system',
-            senderName: 'システム',
-            text: '放課後ロビーへようこそ！黒板でルールを決めて開始しましょう。',
-            timestamp: Date.now(),
-            system: true,
-          },
-        ],
-      }));
-    },
-    [commitState, fillBotsIfSolo]
-  );
-
-  const handleCreateRoom = useCallback(
-    async (name: string) => {
-      schoolAudio.unlock();
-      setConnectBusy(true);
-      setConnectError(null);
-      try {
-        const code = await netRef.current!.hostRoom();
-        const pid = netRef.current!.localPeerId;
-        const rules = defaultRules();
-        const hostP: PlayerState = {
-          id: pid,
-          name,
-          isHost: true,
-          isBot: false,
-          appearance: makeBotAppearance(0),
-          x: 0,
-          y: 0,
-          z: 3.9,
-          yaw: Math.PI,
-          moving: false,
-          editingBoard: false,
-          alive: true,
-          connected: true,
-          tasksCompleted: 0,
-          tasksTotal: 0,
-        };
-        setIsHost(true);
-        isHostRef.current = true;
-        setIsSolo(false);
-        isSoloRef.current = false;
-        setMyId(pid);
-        myIdRef.current = pid;
-        setEditingBoard(false);
-        commitState(() => ({
-          ...makeInitialState(),
-          screen: 'lobby',
-          roomCode: code,
-          rules,
-          players: [hostP],
-          chat: [
-            {
-              id: `welcome_${Date.now()}`,
-              senderId: 'system',
-              senderName: 'システム',
-              text: `ルーム「${code}」を開設しました。コードを共有して参加者を待ちましょう。`,
-              timestamp: Date.now(),
-              system: true,
-            },
-          ],
-        }));
-      } catch (err) {
-        setConnectError(err instanceof Error ? err.message : 'ルーム開設に失敗しました。');
-      } finally {
-        setConnectBusy(false);
-      }
-    },
-    [commitState]
-  );
-
-  const handleJoinRoom = useCallback(async (name: string, code: string) => {
-    schoolAudio.unlock();
-    setConnectBusy(true);
-    setConnectError(null);
-    try {
-      const appearance = makeBotAppearance(Math.floor(Math.random() * 8) + 1);
-      await netRef.current!.joinRoom(code, name, appearance);
-      setIsHost(false);
-      isHostRef.current = false;
-      setIsSolo(false);
-      isSoloRef.current = false;
-      setMyId(netRef.current!.localPeerId);
-      myIdRef.current = netRef.current!.localPeerId;
+        players: layoutPlayersInLobby([host], false),
+        countdown: null,
+        chat: [makeSystemMessage(`ルーム ${code} を作成しました。右上のコードで招待できます。`)],
+        phaseNote: 'Phase 1',
+      };
+      syncRef.current = next;
+      setSyncState(next);
+      schoolAudio.playSchoolChime(true);
     } catch (err) {
-      setConnectError(err instanceof Error ? err.message : 'ルーム参加に失敗しました。');
+      schoolAudio.playError();
+      setTitleError(err instanceof Error ? err.message : 'ルームの作成に失敗しました。');
     } finally {
-      setConnectBusy(false);
+      setBusy(false);
     }
   }, []);
 
-  const handleLeaveToTitle = useCallback(() => {
-    stopCountdown();
-    netRef.current?.notifyClosingAndDestroy();
+  const handleJoinRoom = useCallback(async (name: string, code: string) => {
+    schoolAudio.unlock();
+    schoolAudio.playTap();
+    setTitleError(null);
+    setHostLost(false);
+    setPhaseReadyModal(null);
     setEditingBoard(false);
-    setActiveTask(null);
-    setSettingsOpen(false);
-    setHostLostModal(false);
-    setSyncState(makeInitialState());
-    syncRef.current = makeInitialState();
-  }, [stopCountdown]);
+    setBusy(true);
 
-  // Support `?autostart=1` query parameter to jump straight to Solo lobby
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('autostart') === '1') {
-      handlePlaySolo('あかね');
+    try {
+      const net = netRef.current;
+      if (!net) return;
+      const normalized = await net.joinRoom(code, name, DEFAULT_PLAYER_APPEARANCE);
+      setLocalPlayerId(net.localPeerId);
+
+      const pending: PublicSyncState = {
+        screen: 'lobby',
+        roomCode: normalized,
+        isSolo: false,
+        rules: defaultRules(),
+        players: [],
+        countdown: null,
+        chat: [makeSystemMessage(`ルーム ${normalized} へ接続しています…`)],
+        phaseNote: 'Phase 1',
+      };
+      syncRef.current = pending;
+      setSyncState(pending);
+    } catch (err) {
+      schoolAudio.playError();
+      setTitleError(err instanceof Error ? err.message : 'ルームへの参加に失敗しました。');
+    } finally {
+      setBusy(false);
     }
-  }, [handlePlaySolo]);
+  }, []);
 
-  const handleUpdateRules = (nextRules: LobbyRules) => {
-    schoolAudio.playChalk();
-    commitState((prev) => ({
-      ...prev,
-      rules: nextRules,
-      players: isSoloRef.current ? fillBotsIfSolo(prev.players, nextRules.maxPlayers) : prev.players,
-    }));
-  };
-
-  const handleToggleEditBoard = (open: boolean) => {
-    schoolAudio.playTap();
-    setEditingBoard(open);
-    commitState((prev) => ({
-      ...prev,
-      players: prev.players.map((p) => (p.id === myIdRef.current ? { ...p, editingBoard: open } : p)),
-    }));
-  };
-
-  const handleSendChat = (text: string) => {
-    schoolAudio.playTap();
-    if (isHostRef.current) {
-      const ghostOnly = syncState.screen !== 'lobby' && !myAlive;
-      pushChat(myIdRef.current, localPlayer?.name ?? 'ホスト', text, {
-        color: localPlayer?.appearance.color,
-        ghostOnly,
-      });
-      // Staggered contextual AI replies during solo meeting discussions
-      if (isSoloRef.current && syncRef.current.screen === 'meeting' && !ghostOnly) {
-        const aliveBots = syncRef.current.players.filter((p) => p.isBot && p.alive);
-        const responders = aliveBots.sort(() => Math.random() - 0.5).slice(0, 1);
-        const wolfIds = Object.entries(rolesRef.current)
-          .filter(([, r]) => isWolfRole(r))
-          .map(([id]) => id);
-        responders.forEach((bot, idx) => {
-          window.setTimeout(() => {
-            if (syncRef.current.screen !== 'meeting') return;
-            const reply = generateBotTestimony({
-              bot,
-              botRole: rolesRef.current[bot.id] ?? 'student',
-              witnesses: witnessesRef.current,
-              alivePlayers: syncRef.current.players.filter((p) => p.alive),
-              mapId: syncRef.current.rules.mapId,
-              difficulty: settingsRef.current.cpuDifficulty ?? 'normal',
-              photos: syncRef.current.meeting?.submittedPhotos ?? [],
-              wolfAllies: wolfIds,
-              playerMessage: text,
-            });
-            pushChat(bot.id, bot.name, reply, { color: bot.appearance.color });
-          }, 1150 + idx * 1100);
-        });
-      }
-    } else {
-      netRef.current?.sendToHost({ type: 'chat_send', text, ghostOnly: !myAlive });
-    }
-  };
-
-  const handleVote = (targetId: string) => {
-    schoolAudio.playVoteConfirm();
-    if (isHostRef.current) {
-      commitState((prev) =>
-        prev.meeting
-          ? { ...prev, meeting: { ...prev.meeting, votes: { ...prev.meeting.votes, [myIdRef.current]: targetId } } }
-          : prev
+  const handleToggleEditBoard = useCallback(
+    (open: boolean) => {
+      schoolAudio.unlock();
+      schoolAudio.playTap();
+      setEditingBoard(open);
+      const net = netRef.current;
+      if (!net || !net.isHost) return;
+      const cur = syncRef.current;
+      const updated = layoutPlayersInLobby(
+        cur.players.map((p) => (p.isHost ? { ...p, editingBoard: open } : p)),
+        open
       );
-    } else {
-      netRef.current?.sendToHost({ type: 'action_vote', targetId });
-    }
-  };
+      commitAndBroadcast({ ...cur, players: updated });
+    },
+    [commitAndBroadcast]
+  );
 
-  // Collapsible SettingsModal Debug Actions (host/solo verification)
-  const debugActions: DebugActions = {
-    onForceMeeting: () => {
-      if (syncRef.current.screen === 'title' || syncRef.current.screen === 'lobby') {
-        startMatchHost();
-        window.setTimeout(() => startMeetingHost('emergency', localPlayer?.name ?? 'テスト'), 150);
-      } else {
-        startMeetingHost('emergency', localPlayer?.name ?? 'テスト');
+  const handleUpdateRules = useCallback(
+    (nextRaw: LobbyRules) => {
+      const net = netRef.current;
+      if (!net || !net.isHost) return;
+      schoolAudio.unlock();
+      schoolAudio.playChalk();
+      const rules = sanitizeRules(nextRaw);
+      const cur = syncRef.current;
+
+      let players = cur.players;
+      if (cur.isSolo) {
+        const host = cur.players.find((p) => p.isHost) ?? cur.players[0];
+        if (host) {
+          players = buildSoloPlayers({ ...host, editingBoard: editingBoardRef.current }, rules.maxPlayers);
+        }
       }
+
+      commitAndBroadcast({
+        ...cur,
+        rules,
+        players,
+      });
     },
-    onCompleteOneMyTask: () => {
-      const nextTodo = myTasks.find((t) => !t.completed);
-      if (nextTodo) completeTaskHost(myIdRef.current, nextTodo.spotId);
-    },
-    myTasks,
-    debugVisualize,
-    onToggleDebugVisualize: () => {
-      setDebugVisualize((v) => !v);
-    },
-    onLaunchTaskPreview: (kind: TaskKind, stage?: CarryStage) => {
-      const entry = ALL_TASKS_CATALOG.find((e) => e.kind === kind);
-      const carrySpot = getCarryTasksForMap(syncRef.current.rules.mapId).find((s) => s.kind === kind);
-      if (carrySpot) {
-        setActiveTask({
-          spotId: `dbg_preview_${kind}`,
-          kind,
-          title: carrySpot.title,
-          roomName: carrySpot.roomName,
-          x: carrySpot.x,
-          z: carrySpot.z,
-          completed: false,
-          isCarry: true,
-          carryVisualId: carrySpot.carryVisualId,
-          carryStage: stage ?? 'pickup',
-          pickup: carrySpot.pickup,
-          midway: carrySpot.midway,
-          dropoff: carrySpot.dropoff,
-        });
+    [commitAndBroadcast]
+  );
+
+  const handleCancelCountdown = useCallback(() => {
+    clearCountdownTimer();
+    schoolAudio.playTap();
+    const cur = syncRef.current;
+    if (!netRef.current?.isHost) return;
+    const next: PublicSyncState = {
+      ...cur,
+      countdown: null,
+      chat: [...cur.chat, makeSystemMessage('開始カウントダウンをキャンセルしました。')].slice(-50),
+    };
+    commitAndBroadcast(next);
+  }, [clearCountdownTimer, commitAndBroadcast]);
+
+  const handleStartCountdown = useCallback(() => {
+    schoolAudio.unlock();
+    const net = netRef.current;
+    if (!net || !net.isHost) return;
+    const cur = syncRef.current;
+    const check = validateRules(cur.rules);
+    if (!check.valid) {
+      schoolAudio.playError();
+      showToast(check.error ?? 'ルール設定を確認してください。');
+      return;
+    }
+    if (cur.players.length < 4) {
+      schoolAudio.playError();
+      showToast('ゲーム開始には最低4人の参加者が必要です。');
+      return;
+    }
+
+    setEditingBoard(false);
+    setPhaseReadyModal(null);
+    clearCountdownTimer();
+
+    const updatedPlayers = layoutPlayersInLobby(
+      cur.players.map((p) => ({ ...p, editingBoard: false })),
+      false
+    );
+    commitAndBroadcast({
+      ...cur,
+      players: updatedPlayers,
+      countdown: 10,
+      chat: [...cur.chat, makeSystemMessage('放課後のチャイムまであと10秒です…')].slice(-50),
+    });
+    schoolAudio.playSchoolChime(true);
+
+    countdownTimerRef.current = window.setInterval(() => {
+      const latest = syncRef.current;
+      if (latest.countdown === null) {
+        clearCountdownTimer();
         return;
       }
-      setActiveTask({
-        spotId: `dbg_preview_${kind}`,
-        kind,
-        title: entry?.title ?? kind,
-        roomName: entry ? `${entry.mapLabel} / ${entry.roomName}` : 'テスト起動',
-        x: localPos.x,
-        z: localPos.z,
-        completed: false,
+      const nextCount = latest.countdown - 1;
+      if (nextCount > 0) {
+        schoolAudio.playCountdownTick(false);
+        commitAndBroadcast({ ...latest, countdown: nextCount });
+      } else {
+        clearCountdownTimer();
+        schoolAudio.playCountdownTick(true);
+        schoolAudio.playSchoolChime(false);
+        const ids = latest.players.map((p) => p.id);
+        const assigned = assignRoles(ids, latest.rules);
+        const myRole = assigned[localPlayerId] ?? 'student';
+
+        // Deliver private role packets to connected online peers (kept hidden from public sync)
+        if (!latest.isSolo) {
+          for (const p of latest.players) {
+            if (!p.isHost && !p.isBot) {
+              const role = assigned[p.id] ?? 'student';
+              const allies =
+                role === 'prankster' ? ids.filter((id) => assigned[id] === 'prankster' && id !== p.id) : [];
+              netRef.current?.sendToClient(p.id, {
+                type: 'role_assign',
+                packet: { role, allies, taskIds: [] },
+              });
+            }
+          }
+        }
+
+        commitAndBroadcast({
+          ...latest,
+          countdown: 0,
+          chat: [...latest.chat, makeSystemMessage('準備完了！チャイムが鳴りました。')].slice(-50),
+        });
+        setPhaseReadyModal({
+          role: myRole,
+          participantCount: latest.players.length,
+        });
+      }
+    }, 1000);
+  }, [clearCountdownTimer, commitAndBroadcast, localPlayerId, showToast]);
+
+  const handleSendChat = useCallback(
+    (rawText: string) => {
+      const clean = rawText.trim().slice(0, 80);
+      if (!clean) return;
+      schoolAudio.unlock();
+      schoolAudio.playTap();
+      const net = netRef.current;
+      if (!net) return;
+
+      if (!net.isHost && !net.isSolo) {
+        net.sendToHost({ type: 'chat_send', text: clean });
+        return;
+      }
+
+      const cur = syncRef.current;
+      const me = cur.players.find((p) => p.id === localPlayerId) ?? cur.players[0];
+      if (!me) return;
+      const until = Date.now() + 5000;
+      const msg: ChatMessage = {
+        id: makeMessageId(),
+        senderId: me.id,
+        senderName: me.name,
+        senderColor: me.appearance.color,
+        text: clean,
+        timestamp: Date.now(),
+      };
+      const nextPlayers = cur.players.map((p) =>
+        p.id === me.id ? { ...p, bubbleText: clean, bubbleUntil: until } : p
+      );
+      commitAndBroadcast({
+        ...cur,
+        players: nextPlayers,
+        chat: [...cur.chat, msg].slice(-50),
       });
-    },
-    onJumpToCarryPoint: (kind: CarryTaskKind, point: 'pickup' | 'dropoff') => {
-      const spot = getCarryTasksForMap(syncRef.current.rules.mapId).find((s) => s.kind === kind);
-      if (!spot) return;
-      const coord = point === 'dropoff' ? spot.dropoff : spot.pickup;
-      if (!coord) return;
-      engineRef.current?.setLocalPosition(coord.x, coord.z, 0);
-      setLocalPos({ x: coord.x, z: coord.z, roomName: coord.roomName });
-      if (point === 'dropoff' && spot.carryVisualId) {
-        setPlayerCarryHost(myIdRef.current, spot.carryVisualId);
+
+      // Friendly lightweight CPU bubble echo in solo lobby
+      if (cur.isSolo) {
+        const bots = cur.players.filter((p) => p.isBot);
+        if (bots.length > 0) {
+          if (botReplyTimerRef.current !== null) window.clearTimeout(botReplyTimerRef.current);
+          botReplyTimerRef.current = window.setTimeout(() => {
+            const latest = syncRef.current;
+            if (latest.screen !== 'lobby') return;
+            const responder = bots[Math.floor(Math.random() * bots.length)];
+            const pool = SOLO_REPLIES[responder.toneLabel ?? '丁寧'] ?? SOLO_REPLIES['丁寧'];
+            const reply = pool[Math.floor(Math.random() * pool.length)];
+            const replyUntil = Date.now() + 4500;
+            const botMsg: ChatMessage = {
+              id: makeMessageId(),
+              senderId: responder.id,
+              senderName: responder.name,
+              senderColor: responder.appearance.color,
+              text: reply,
+              timestamp: Date.now(),
+            };
+            const updated: PublicSyncState = {
+              ...latest,
+              players: latest.players.map((p) =>
+                p.id === responder.id ? { ...p, bubbleText: reply, bubbleUntil: replyUntil } : p
+              ),
+              chat: [...latest.chat, botMsg].slice(-50),
+            };
+            syncRef.current = updated;
+            setSyncState(updated);
+          }, 850);
+        }
       }
     },
-    onTriggerSabotage: (t) => {
-      triggerSabotageHost(t);
-    },
-    onPreviewResult: (winner) => {
-      const cur = syncRef.current;
-      const previewResult: GameResult = {
-        winner,
-        reason:
-          winner === 'students'
-            ? 'デバッグ確認：生徒陣営勝利プレビュー'
-            : 'デバッグ確認：人狼陣営勝利プレビュー',
-        modeId: cur.rules.modeId,
-        mapId: cur.rules.mapId,
-        players: cur.players.map((p, i) => ({
-          id: p.id,
-          name: p.name,
-          color: p.appearance.color,
-          appearance: p.appearance,
-          role: rolesRef.current[p.id] ?? (i === 1 ? 'prankster' : 'student'),
-          alive: i !== 2,
-          tasksCompleted: Math.min(cur.rules.taskCount, p.tasksCompleted + (i % 2 === 0 ? 2 : 1)),
-          tasksTotal: cur.rules.taskCount,
-          kills: i === 1 ? 1 : 0,
-          isBot: p.isBot,
-        })),
-        photos: allPhotos,
-      };
-      schoolAudio.playResultFanfare(winner === 'students');
-      commitState((prev) => ({
-        ...prev,
-        screen: 'gameover',
-        result: previewResult,
-      }));
-    },
-    onTestDummyPhoto: () => {
-      const dataUrl = engineRef.current?.capturePhotoDataUrl() ?? '';
-      if (!dataUrl) return;
-      schoolAudio.playShutter();
-      setFlashWhite(true);
-      window.setTimeout(() => setFlashWhite(false), 160);
-      const ph: PhotoEvidence = {
-        id: `dbg_${Date.now()}`,
-        photographerId: myIdRef.current,
-        photographerName: localPlayer?.name ?? '新聞部',
-        dataUrl,
-        location: localPos.roomName,
-        timeLabel: nowTimeStr(),
-        submitted: false,
-        filmNo: myPhotos.length + 1,
-      };
-      setMyPhotos((prev) => [...prev.slice(-2), ph]);
-      setAllPhotos((prev) => [...prev, ph]);
-    },
-  };
+    [commitAndBroadcast, localPlayerId]
+  );
 
-  const handleSubmitPhoto = (photo: PhotoEvidence) => {
-    schoolAudio.playShutter();
-    setMyPhotos((prev) => prev.map((p) => (p.id === photo.id ? { ...p, submitted: true } : p)));
-    if (isHostRef.current) {
-      commitState((prev) =>
-        prev.meeting
-          ? {
-              ...prev,
-              meeting: {
-                ...prev.meeting,
-                submittedPhotos: [...prev.meeting.submittedPhotos, { ...photo, submitted: true }],
-              },
-            }
-          : prev
-      );
-    } else {
-      netRef.current?.sendToHost({ type: 'action_submit_photo', photo });
+  const handleLeave = useCallback(() => {
+    schoolAudio.playTap();
+    clearCountdownTimer();
+    if (botReplyTimerRef.current !== null) window.clearTimeout(botReplyTimerRef.current);
+    netRef.current?.notifyClosingAndDestroy();
+    setEditingBoard(false);
+    setPhaseReadyModal(null);
+    setHostLost(false);
+    setTitleError(null);
+    const fresh = createInitialState();
+    syncRef.current = fresh;
+    setSyncState(fresh);
+  }, [clearCountdownTimer]);
+
+  const handleReturnFromReady = useCallback(() => {
+    schoolAudio.playTap();
+    setPhaseReadyModal(null);
+    if (netRef.current?.isHost) {
+      const cur = syncRef.current;
+      commitAndBroadcast({ ...cur, countdown: null });
     }
-  };
+  }, [commitAndBroadcast]);
+
+  const isHost = netRef.current?.isHost ?? syncState.isSolo;
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#1e2430]">
-      {/* Isolated Three.js WebGL Mount */}
-      <div ref={mountRef} data-testid="three-canvas-mount" className="absolute inset-0 h-full w-full" />
-
-      {/* Camera Shutter White Flash */}
-      {flashWhite && <div className="fixed inset-0 z-50 bg-white/80 pointer-events-none" />}
-
-      {/* Floating 3D Overhead Name Pills & Speech Bubbles */}
-      {(syncState.screen === 'lobby' || syncState.screen === 'playing') && !editingBoard && (
-        <div className="fixed inset-0 z-10 overflow-hidden pointer-events-none">
-          {labels.map((lb) => (
-            <div
-              key={lb.id}
-              className="absolute -translate-x-1/2 -translate-y-full flex flex-col items-center gap-1"
-              style={{
-                left: lb.x,
-                top: lb.y,
-                opacity: lb.opacity,
-                transform: `translate(-50%, -100%) scale(${lb.scale})`,
-              }}
-            >
-              {lb.bubbleText && (
-                <div className="max-w-[160px] rounded-md bg-[#f4efe6] text-[#28313f] border border-[#73573e]/50 px-2 py-1 text-[11px] font-medium shadow">
-                  {lb.bubbleText}
-                </div>
-              )}
-              <div
-                className={`flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-bold shadow whitespace-nowrap border ${
-                  lb.isVictim
-                    ? 'bg-[#d4655a] text-white border-white/50'
-                    : 'bg-[#181e2a]/82 text-[#f1efea] border-white/15'
-                }`}
-              >
-                <span className="h-2 w-2 rounded-full shrink-0" style={{ backgroundColor: lb.color }} />
-                <span>{lb.name}</span>
-                {lb.isHost && <Crown className="h-2.5 w-2.5 text-[#f5ce52]" />}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Touch-Only Virtual Joystick (never rendered on PC!) */}
-      {isTouchDevice && (syncState.screen === 'lobby' || syncState.screen === 'playing') && !editingBoard && !activeTask && (
-        <VirtualJoystick onChange={(x, y) => engineRef.current?.setJoystick(x, y)} />
-      )}
-
-      {/* Compact Front-Facing Inspection Toggle (3rd-person camera is always active) */}
-      {(syncState.screen === 'lobby' || syncState.screen === 'playing') &&
-        !editingBoard &&
-        !activeTask &&
-        !settingsOpen &&
-        syncState.countdown === null && (
-          <div
-            className={`fixed z-30 flex items-center gap-2 pointer-events-auto ${
-              syncState.screen === 'lobby'
-                ? 'top-4 left-1/2 -translate-x-1/2'
-                : 'top-4 right-16'
-            }`}
-          >
-            <button
-              type="button"
-              data-testid="toggle-face-view"
-              onClick={() => engineRef.current?.toggleFaceInspectMode()}
-              className={`hud-panel flex items-center gap-1.5 h-9 px-3 rounded-md text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
-                faceViewActive
-                  ? 'border-[#f5ce52] text-[#f5ce52] bg-[#283b33]/92'
-                  : 'text-[#f1efea]/90 hover:bg-[#232c3d]'
-              }`}
-            >
-              <Eye className="h-3.5 w-3.5" />
-              {faceViewActive ? '通常視点に戻る (V)' : '正面確認 (V)'}
-            </button>
-          </div>
-        )}
-
-      {/* Screens */}
-      {syncState.screen === 'title' && (
+    <div className="relative h-screen w-screen overflow-hidden bg-[#111722] select-none">
+      {syncState.screen === 'title' ? (
         <TitleScreen
           defaultName="あかね"
-          muted={settings.muted}
-          busy={connectBusy}
-          errorText={connectError}
-          onToggleMute={() => setSettings((s) => ({ ...s, muted: !s.muted }))}
+          muted={muted}
+          busy={busy}
+          errorText={titleError}
+          onToggleMute={handleToggleMute}
           onCreateRoom={handleCreateRoom}
           onJoinRoom={handleJoinRoom}
           onPlaySolo={handlePlaySolo}
-          onClearError={() => setConnectError(null)}
+          onClearError={() => setTitleError(null)}
         />
+      ) : (
+        <div className="relative h-full w-full overflow-hidden">
+          {/* Isolated 2.5D Classroom Canvas */}
+          <canvas
+            ref={canvasRef}
+            className="block h-full w-full"
+            aria-label="放課後の教室ロビー"
+          />
+          {/* Subtle atmospheric film vignette */}
+          <div className="film-vignette pointer-events-none absolute inset-0" />
+
+          {/* Frosted Glass Lobby HUD & Chalkboard Rules Editor */}
+          <LobbyHUD
+            roomCode={syncState.roomCode}
+            isHost={isHost}
+            isSolo={syncState.isSolo}
+            muted={muted}
+            rules={syncState.rules}
+            players={syncState.players}
+            chat={syncState.chat}
+            countdown={syncState.countdown}
+            editingBoard={editingBoard}
+            onToggleMute={handleToggleMute}
+            onToggleEditBoard={handleToggleEditBoard}
+            onUpdateRules={handleUpdateRules}
+            onStartCountdown={handleStartCountdown}
+            onCancelCountdown={handleCancelCountdown}
+            onSendChat={handleSendChat}
+            onLeave={handleLeave}
+          />
+        </div>
       )}
 
-      {syncState.screen === 'lobby' && (
-        <LobbyHUD
-          roomCode={syncState.roomCode}
-          isHost={isHost}
-          isSolo={isSolo}
-          rules={syncState.rules}
-          players={syncState.players}
-          chat={syncState.chat}
-          countdown={syncState.countdown}
-          editingBoard={editingBoard}
-          onToggleEditBoard={handleToggleEditBoard}
-          onUpdateRules={handleUpdateRules}
-          onStartCountdown={startCountdown}
-          onCancelCountdown={stopCountdown}
-          onSendChat={handleSendChat}
-          onLeave={handleLeaveToTitle}
-        />
+      {/* Subtle transient feedback toast */}
+      {toast && (
+        <div className="pointer-events-none fixed bottom-20 left-1/2 -translate-x-1/2 z-50 glass-panel rounded-lg px-4 py-2 text-xs text-[#f5ce52] shadow-lg anim-enter">
+          {toast}
+        </div>
       )}
 
-      {syncState.screen === 'playing' && (
-        <GameHUD
-          mapId={syncState.rules.mapId}
-          modeId={syncState.rules.modeId}
-          myRole={myRole}
-          myAlive={myAlive}
-          localPos={localPos}
-          myTasks={myTasks}
-          taskProgressDone={syncState.taskProgressDone}
-          taskProgressTotal={syncState.taskProgressTotal}
-          phaseLabel={syncState.phaseLabel}
-          dayNumber={syncState.dayNumber}
-          sabotage={syncState.sabotage}
-          victims={syncState.victims}
-          nearbyTaskSpotId={nearbyTask?.spotId ?? null}
-          nearbySabotageFixId={nearbyFix?.id ?? null}
-          nearbyVictimId={nearbyVictim?.id ?? null}
-          nearbyEmergency={nearbyEmergency}
-          emergencyUsesLeft={syncState.emergencyUsesLeft ?? 2}
-          killTarget={killTarget}
-          roleTarget={roleTarget}
-          killCooldown={killCooldown}
-          roleCooldown={roleCooldown}
-          sabotageCooldown={sabotageCooldown}
-          photosRemaining={Math.max(0, 3 - myPhotos.length)}
-          seerReports={seerReports}
-          sabMenuSignal={sabMenuSignal}
-          carryingVisualId={localPlayer?.carryingVisualId ?? null}
-          carryShock={carryShock}
-          fullMapOpen={fullMapOpen}
-          onToggleFullMap={() => setFullMapOpen((v) => !v)}
-          onOpenSettings={() => setSettingsOpen(true)}
-          onTriggerTask={handleTriggerTask}
-          onFixSabotage={(spotId) => {
-            if (isHostRef.current) fixSabotageHost(spotId);
-            else netRef.current?.sendToHost({ type: 'action_fix_sabotage', spotId });
-          }}
-          onReportVictim={handleReport}
-          onCallEmergency={handleEmergency}
-          onKill={handleKill}
-          onSabotage={(type) => {
-            setSabotageCooldown(22);
-            if (isHostRef.current) triggerSabotageHost(type);
-            else netRef.current?.sendToHost({ type: 'action_sabotage', sabotageType: type });
-          }}
-          onUseRoleAction={handleRoleAction}
-        />
-      )}
-
-      {syncState.screen === 'meeting' && syncState.meeting && (
-        <MeetingModal
-          modeId={syncState.rules.modeId}
-          meeting={syncState.meeting}
-          players={syncState.players}
-          localPlayerId={myId}
-          myRole={myRole}
-          myAlive={myAlive}
-          myAllies={myAllies}
-          myPhotos={myPhotos}
-          seerReports={seerReports}
-          chat={syncState.chat}
-          onVote={handleVote}
-          onSendChat={handleSendChat}
-          onSubmitPhoto={handleSubmitPhoto}
-        />
-      )}
-
-      {syncState.screen === 'gameover' && syncState.result && (
-        <ResultModal
-          result={syncState.result}
-          onReturnLobby={() => {
-            setRoleReveal(null);
-            commitState((prev) => ({
-              ...prev,
-              screen: 'lobby',
-              result: null,
-              meeting: null,
-              sabotage: null,
-              victims: [],
-              players: prev.players.map((p) => ({ ...p, alive: true, tasksCompleted: 0 })),
-            }));
-          }}
-          onReturnTitle={handleLeaveToTitle}
-        />
-      )}
-
-      {roleReveal && (
-        <RoleRevealOverlay
-          role={roleReveal.role}
-          playerName={localPlayer?.name ?? 'あかね'}
-          playerAppearance={localPlayer?.appearance}
-          allyNames={roleReveal.allyNames}
-          onDismiss={() => {
-            if (roleRevealTimerRef.current !== null) {
-              window.clearTimeout(roleRevealTimerRef.current);
-              roleRevealTimerRef.current = null;
-            }
-            setRoleReveal(null);
-          }}
-        />
-      )}
-
-      {activeTask && (
-        <TaskModal
-          task={activeTask}
-          difficulty={syncState.rules.taskDifficulty ?? settings.taskDifficulty ?? 'normal'}
-          onComplete={handleCompleteTask}
-          onStageAdvance={handleStageAdvance}
-          onClose={() => setActiveTask(null)}
-        />
-      )}
-
-      {settingsOpen && (
-        <SettingsModal
-          settings={settings}
-          onChange={setSettings}
-          onClose={() => setSettingsOpen(false)}
-          onLeave={handleLeaveToTitle}
-          debugActions={isHost ? debugActions : undefined}
-        />
-      )}
-
-      {hostLostModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-4">
-          <div className="hud-panel rounded-md p-6 max-w-sm w-full text-center space-y-4">
-            <h2 className="text-lg font-bold text-[#f5ce52]">ホストが退出しました</h2>
-            <p className="text-xs text-[#f1efea]/80">ルームが閉じられたため、タイトル画面へ戻ります。</p>
+      {/* Honest Phase 1 Ready Modal when 10s chime countdown finishes */}
+      {phaseReadyModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0d121a]/65 backdrop-blur-sm p-4">
+          <div className="glass-panel w-full max-w-md rounded-xl p-6 text-center shadow-2xl border border-[#f5ce52]/35 anim-pop">
+            <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-[#6ba38d]/20 border border-[#6ba38d]/45 text-[#6ba38d]">
+              <CheckCircle2 className="h-6 w-6" />
+            </div>
+            <h2 className="font-hand text-xl font-bold text-[#f1efea] tracking-wide">
+              放課後のチャイムが鳴りました
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-[#f1efea]/75">
+              Phase 1（デザイン基盤・タイトル・PeerJS通信・教室ロビー＆黒板ルール・10秒カウント）が完了しました。
+            </p>
+            <div className="mt-4 grid grid-cols-2 gap-2.5 text-left">
+              <div className="rounded-lg bg-white/5 border border-white/10 p-3">
+                <div className="text-[10px] text-[#f1efea]/55">参加人数</div>
+                <div className="mt-0.5 font-mono-code text-base font-bold text-[#f1efea]">
+                  {phaseReadyModal.participantCount}人
+                </div>
+              </div>
+              <div className="rounded-lg bg-white/5 border border-white/10 p-3">
+                <div className="text-[10px] text-[#f1efea]/55">仮割り当て役職</div>
+                <div className="mt-0.5 text-base font-bold text-[#f5ce52]">
+                  {roleDisplayName(phaseReadyModal.role)}
+                </div>
+              </div>
+            </div>
             <button
               type="button"
-              onClick={handleLeaveToTitle}
-              className="w-full h-10 rounded bg-[#f5ce52] text-[#1e252e] font-bold text-sm cursor-pointer"
+              onClick={handleReturnFromReady}
+              className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#f5ce52] py-2.5 text-sm font-bold text-[#1d2823] hover:bg-[#f9d96f] cursor-pointer transition-colors"
             >
-              タイトルへ戻る
+              <RotateCcw className="h-4 w-4" />
+              ロビーに戻る
             </button>
           </div>
         </div>
       )}
 
-      {/* Subtle toast if present */}
-      {syncState.lastToast && (
-        <div className="sr-only" role="status">
-          {eliminationLabel(syncState.rules.modeId)} {roleDisplayName(myRole)} {syncState.lastToast.text}
+      {/* Clean Host Disconnect Notice */}
+      {hostLost && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0d121a]/75 backdrop-blur-sm p-4">
+          <div className="glass-panel w-full max-w-sm rounded-xl p-6 text-center shadow-2xl border border-[#d4655a]/40 anim-pop">
+            <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-[#d4655a]/20 text-[#d4655a]">
+              <WifiOff className="h-5 w-5" />
+            </div>
+            <h2 className="text-base font-bold text-[#f1efea]">ホストとの接続が切れました</h2>
+            <p className="mt-2 text-xs text-[#f1efea]/70">
+              ルームが解散されたか、通信が中断されました。タイトル画面へ戻ります。
+            </p>
+            <button
+              type="button"
+              onClick={handleLeave}
+              className="mt-5 w-full rounded-lg bg-[#d4655a] py-2.5 text-sm font-bold text-white hover:bg-[#df756b] cursor-pointer transition-colors"
+            >
+              タイトルに戻る
+            </button>
+          </div>
         </div>
       )}
     </div>
   );
 }
+
+export default App;

@@ -1,21 +1,33 @@
 import React, { useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Crown,
   LogOut,
   MessageSquare,
-  ChevronDown,
-  ChevronUp,
-  SlidersHorizontal,
   Send,
+  SlidersHorizontal,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
-import { ChatMessage, LobbyRules, MapId, PlayerState, TaskDifficulty } from '../game/types';
 import {
-  clampRoleCount,
-  getActiveRolesForMode,
-  roleDisplayName,
+  ChatMessage,
+  CpuDifficulty,
+  KillRangeId,
+  LobbyRules,
+  PlayerState,
+  TaskBarMode,
+} from '../game/types';
+import {
+  cpuDifficultyLabel,
+  killRangeLabel,
+  maxPrankstersForPlayers,
+  maxSpecialRoleForPlayers,
+  sanitizeRules,
+  taskBarModeLabel,
   validateRules,
 } from '../game/rules';
 
@@ -23,11 +35,13 @@ interface Props {
   roomCode: string;
   isHost: boolean;
   isSolo: boolean;
+  muted: boolean;
   rules: LobbyRules;
   players: PlayerState[];
   chat: ChatMessage[];
   countdown: number | null;
   editingBoard: boolean;
+  onToggleMute: () => void;
   onToggleEditBoard: (open: boolean) => void;
   onUpdateRules: (next: LobbyRules) => void;
   onStartCountdown: () => void;
@@ -36,15 +50,57 @@ interface Props {
   onLeave: () => void;
 }
 
+const StepperRow: React.FC<{
+  label: string;
+  valueText: string;
+  onDec: () => void;
+  onInc: () => void;
+  decDisabled?: boolean;
+  incDisabled?: boolean;
+  hint?: string;
+}> = ({ label, valueText, onDec, onInc, decDisabled, incDisabled, hint }) => (
+  <div className="flex items-center justify-between gap-2 py-1.5 border-b border-[#f1efea]/10">
+    <div className="min-w-0">
+      <span className="text-[13px] text-[#f1efea]/90">{label}</span>
+      {hint && <span className="ml-2 text-[10.5px] text-[#f5ce52]/80">{hint}</span>}
+    </div>
+    <div className="flex items-center gap-2 shrink-0">
+      <button
+        type="button"
+        disabled={decDisabled}
+        onClick={onDec}
+        aria-label={`${label}を減らす`}
+        className="h-7 w-7 rounded border border-[#f1efea]/30 text-[#f1efea] hover:bg-white/10 disabled:opacity-30 cursor-pointer flex items-center justify-center"
+      >
+        −
+      </button>
+      <span className="min-w-[54px] text-center font-mono-code text-sm font-semibold chalk-selected tabular-nums">
+        {valueText}
+      </span>
+      <button
+        type="button"
+        disabled={incDisabled}
+        onClick={onInc}
+        aria-label={`${label}を増やす`}
+        className="h-7 w-7 rounded border border-[#f1efea]/30 text-[#f1efea] hover:bg-white/10 disabled:opacity-30 cursor-pointer flex items-center justify-center"
+      >
+        ＋
+      </button>
+    </div>
+  </div>
+);
+
 export const LobbyHUD: React.FC<Props> = ({
   roomCode,
   isHost,
   isSolo,
+  muted,
   rules,
   players,
   chat,
   countdown,
   editingBoard,
+  onToggleMute,
   onToggleEditBoard,
   onUpdateRules,
   onStartCountdown,
@@ -53,7 +109,7 @@ export const LobbyHUD: React.FC<Props> = ({
   onLeave,
 }) => {
   const [copied, setCopied] = useState(false);
-  const [chatOpen, setChatOpen] = useState(true);
+  const [chatOpen, setChatOpen] = useState(false);
   const [chatText, setChatText] = useState('');
 
   const handleCopy = async () => {
@@ -74,24 +130,25 @@ export const LobbyHUD: React.FC<Props> = ({
     setChatText('');
   };
 
+  const patchRules = (patch: Partial<LobbyRules>) => {
+    onUpdateRules(sanitizeRules({ ...rules, ...patch }));
+  };
+
   const validation = validateRules(rules);
-  const { wolf, specials } = getActiveRolesForMode(rules.modeId);
+  const maxPrank = maxPrankstersForPlayers(rules.maxPlayers);
+  const maxSpec = maxSpecialRoleForPlayers(rules.maxPlayers);
 
   return (
     <div className="fixed inset-0 z-20 pointer-events-none">
-      {/* TOP RIGHT: Room code (online only) + Leave */}
+      {/* TOP RIGHT: Room code (STRICTLY HIDDEN in solo mode!) + Sound + Leave */}
       <div className="fixed top-4 right-4 flex items-center gap-2 pointer-events-auto">
-        {isSolo ? (
-          <div className="hud-panel flex items-center gap-1.5 h-10 px-3.5 rounded-md text-xs font-bold text-[#f1efea]/90 whitespace-nowrap">
-            <span className="h-2 w-2 rounded-full bg-[#6ba38d]" />
-            ソロプレイ
-          </div>
-        ) : (
+        {!isSolo && (
           <button
             type="button"
+            data-testid="room-code-copy"
             onClick={handleCopy}
             aria-label="ルームコードをコピー"
-            className="hud-panel flex items-center gap-2 h-10 px-3.5 rounded-md text-[#f1efea] hover:bg-[#232c3d] transition-colors cursor-pointer whitespace-nowrap"
+            className="glass-panel flex items-center gap-2 h-10 px-3.5 rounded-md text-[#f1efea] hover:bg-[#222c3f] transition-colors cursor-pointer whitespace-nowrap"
           >
             <span className="text-[11px] text-[#f1efea]/65">CODE</span>
             <span className="font-mono-code text-sm font-semibold text-[#f5ce52]">{roomCode}</span>
@@ -105,45 +162,50 @@ export const LobbyHUD: React.FC<Props> = ({
 
         <button
           type="button"
+          onClick={onToggleMute}
+          aria-label={muted ? 'サウンドオン' : 'ミュート'}
+          className="glass-panel h-10 w-10 rounded-md flex items-center justify-center text-[#f1efea] hover:bg-[#222c3f] transition-colors cursor-pointer"
+        >
+          {muted ? <VolumeX className="h-4 w-4 text-[#d4655a]" /> : <Volume2 className="h-4 w-4 text-[#f5ce52]" />}
+        </button>
+
+        <button
+          type="button"
+          data-testid="btn-leave-lobby"
           onClick={onLeave}
-          className="hud-panel flex items-center gap-1.5 h-10 px-3 rounded-md text-xs font-bold text-[#f1efea] hover:bg-[#d4655a]/85 transition-colors cursor-pointer whitespace-nowrap"
+          className="glass-panel flex items-center gap-1.5 h-10 px-3.5 rounded-md text-xs font-bold text-[#f1efea] hover:bg-[#d4655a]/85 transition-colors cursor-pointer whitespace-nowrap"
         >
           <LogOut className="h-3.5 w-3.5" />
           退出
         </button>
       </div>
 
-      {/* TOP LEFT: Collapsible Chat & Compact Player List */}
+      {/* TOP LEFT: Compact Participants (up to 20) + Collapsible Chat */}
       <div className="fixed top-4 left-4 w-72 max-w-[calc(100vw-2rem)] flex flex-col gap-2 pointer-events-auto">
-        {/* Compact Players bar */}
-        <div className="hud-panel rounded-md px-3 py-2">
-          <div className="flex items-center justify-between mb-1.5">
-            <span className="text-[11px] font-bold text-[#f1efea]/75">
-              参加者 {players.length}/{rules.maxPlayers}
+        <div className="glass-panel rounded-md px-3 py-2.5">
+          <div className="flex items-center justify-between text-[11px] mb-1.5">
+            <span className="font-bold text-[#f1efea] tabular-nums">
+              参加者 {players.length} / {rules.maxPlayers}
             </span>
-            <span className="text-[10px] text-[#f5ce52]">
-              {isSolo ? 'AI自動補完' : 'オンライン'}
+            <span className="text-[#f5ce52]">
+              {isSolo ? 'ソロ・AI自動補完' : 'オンライン'}
             </span>
           </div>
-          <div className="flex flex-wrap gap-1.5">
+          <div className="max-h-20 overflow-y-auto school-scroll flex flex-wrap gap-x-2.5 gap-y-1 text-[11px] text-[#f1efea]/90">
             {players.map((p) => (
-              <div
-                key={p.id}
-                className="flex items-center gap-1 rounded bg-[#f1efea]/10 px-1.5 py-0.5 text-[11px] text-[#f1efea]"
-              >
+              <span key={p.id} className="inline-flex items-center gap-1 whitespace-nowrap">
                 <span
-                  className="h-2 w-2 rounded-full shrink-0"
+                  className="inline-block h-2 w-2 rounded-full shrink-0"
                   style={{ backgroundColor: p.appearance.color }}
                 />
-                <span className="max-w-[78px] truncate">{p.name}</span>
+                <span className="max-w-[84px] truncate">{p.name}</span>
                 {p.isHost && <Crown className="h-3 w-3 text-[#f5ce52]" />}
-              </div>
+              </span>
             ))}
           </div>
         </div>
 
-        {/* Collapsible Chat Box */}
-        <div className="hud-panel rounded-md overflow-hidden">
+        <div className="glass-panel rounded-md overflow-hidden">
           <button
             type="button"
             onClick={() => setChatOpen((v) => !v)}
@@ -159,8 +221,11 @@ export const LobbyHUD: React.FC<Props> = ({
           {chatOpen && (
             <div className="border-t border-[#f1efea]/12">
               <div className="h-36 overflow-y-auto px-3 py-2 space-y-1.5 school-scroll text-xs">
-                {chat.slice(-24).map((m) => (
-                  <div key={m.id} className={m.system ? 'text-[#f5ce52]/90 text-[11px]' : 'leading-snug'}>
+                {chat.slice(-30).map((m) => (
+                  <div
+                    key={m.id}
+                    className={m.system ? 'text-[#f5ce52]/90 text-[11px] leading-snug' : 'leading-snug'}
+                  >
                     {!m.system && (
                       <span
                         className="font-bold mr-1.5"
@@ -176,6 +241,7 @@ export const LobbyHUD: React.FC<Props> = ({
               <form onSubmit={submitChat} className="flex border-t border-[#f1efea]/12">
                 <input
                   type="text"
+                  data-testid="lobby-chat-input"
                   value={chatText}
                   onChange={(e) => setChatText(e.target.value)}
                   maxLength={80}
@@ -195,7 +261,7 @@ export const LobbyHUD: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* BOTTOM CENTER: Host Blackboard Toggle Button */}
+      {/* BOTTOM CENTER: Host Rule Settings Button */}
       {!editingBoard && countdown === null && (
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 flex items-center gap-3 pointer-events-auto">
           {isHost ? (
@@ -203,228 +269,293 @@ export const LobbyHUD: React.FC<Props> = ({
               type="button"
               data-testid="open-blackboard"
               onClick={() => onToggleEditBoard(true)}
-              className="flex items-center gap-2 h-12 px-6 rounded-md bg-[#283b33] text-[#f5ce52] font-bold text-sm border-2 border-[#73573e] shadow-[0_10px_26px_rgba(0,0,0,0.42)] hover:bg-[#31483f] transition-colors cursor-pointer whitespace-nowrap"
+              className="flex items-center gap-2 h-12 px-7 rounded-md bg-[#283b33] hover:bg-[#31483f] text-[#f5ce52] font-bold text-sm border-2 border-[#73573e] shadow-[0_12px_28px_rgba(10,14,22,0.48)] transition-transform duration-150 active:scale-[0.98] cursor-pointer whitespace-nowrap"
             >
               <SlidersHorizontal className="h-4 w-4" />
-              黒板でルール設定
+              ルール設定（黒板）
             </button>
           ) : (
-            <div className="hud-panel px-4 py-2 rounded-md text-xs text-[#f1efea]/85">
+            <div className="glass-panel px-5 py-2.5 rounded-md text-xs text-[#f1efea]/88">
               ホストが黒板でルールを調整中...
             </div>
           )}
         </div>
       )}
 
-      {/* HOST INTERACTIVE CHALK BLACKBOARD RULE EDITOR */}
+      {/* HOST CHALKBOARD 13-RULE EDITOR */}
       {editingBoard && isHost && (
-        <div className="fixed inset-0 z-30 flex items-center justify-center bg-black/35 px-4 pointer-events-auto">
-          <div className="relative w-full max-w-2xl rounded-md bg-chalkboard border-[10px] border-[#73573e] shadow-[0_24px_60px_rgba(0,0,0,0.6)] p-6 sm:p-7 text-[#f1efea] font-chalk anim-pop">
-            {/* Close / walk away from board */}
-            <button
-              type="button"
-              onClick={() => onToggleEditBoard(false)}
-              aria-label="黒板から離れる"
-              className="absolute top-3 right-3 p-1.5 rounded hover:bg-white/10 text-[#f1efea]/80 cursor-pointer"
-            >
-              <X className="h-5 w-5" />
-            </button>
-
-            <h2 className="text-xl sm:text-2xl font-semibold tracking-wide border-b border-[#f1efea]/25 pb-2.5 mb-5">
-              黒板ルール設定
-            </h2>
-
-            <div className="space-y-5 text-sm sm:text-base">
-              {/* 1. Map */}
-              <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-5">
-                <span className="w-24 shrink-0 text-[#f1efea]/70 text-sm">マップ</span>
-                <div className="flex flex-wrap gap-x-5 gap-y-2">
-                  {(
-                    [
-                      ['classroom', '教室と廊下'],
-                      ['special', '図書室・図工室・音楽室・放送室'],
-                      ['schoolyard', '校庭'],
-                    ] as [MapId, string][]
-                  ).map(([id, label]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => onUpdateRules({ ...rules, mapId: id })}
-                      className={`pb-1 text-left transition-colors cursor-pointer ${
-                        rules.mapId === id ? 'chalk-active font-semibold' : 'text-[#f1efea]/85 hover:text-[#f5ce52]'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
+        <div className="fixed inset-0 z-30 flex items-center justify-center bg-black/38 px-3 sm:px-5 pointer-events-auto">
+          <div className="relative w-full max-w-3xl max-h-[90vh] flex flex-col rounded-md bg-chalkboard border-[10px] border-[#73573e] shadow-[0_26px_64px_rgba(0,0,0,0.62)] text-[#f1efea] font-hand anim-pop overflow-hidden">
+            {/* Header */}
+            <div className="flex items-center justify-between px-5 sm:px-7 py-3.5 border-b border-[#f1efea]/22">
+              <div>
+                <h2 className="text-lg sm:text-xl font-bold tracking-wide">
+                  黒板ルール設定
+                </h2>
+                <div className="text-[11px] text-[#f1efea]/70 mt-0.5">
+                  常時リアルタイム制（文化祭ルール）· 脱落＝反省文100枚 · 一般生徒は自動調整（{Math.max(0, validation.studentCount)}人）
                 </div>
               </div>
+              <button
+                type="button"
+                onClick={() => onToggleEditBoard(false)}
+                aria-label="黒板から離れる"
+                className="p-1.5 rounded hover:bg-white/10 text-[#f1efea]/80 cursor-pointer"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
 
-              {/* 2. Mode (Unified: いつでもキル（文化祭）) */}
-              <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-5">
-                <span className="w-24 shrink-0 text-[#f1efea]/70 text-sm">モード</span>
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="chalk-active font-semibold">いつでもキル（文化祭モード）</span>
-                  <span className="text-xs text-[#f1efea]/70">· 脱落ルール：反省文100枚</span>
-                </div>
-              </div>
+            {/* Scrollable 2-column 13-rule grid */}
+            <div className="flex-1 overflow-y-auto px-5 sm:px-7 py-4 grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-2 school-scroll school-scroll-chalk">
+              {/* LEFT COLUMN: Players, Roles, Tasks, Kill & Vision */}
+              <div>
+                <StepperRow
+                  label="1. 参加人数"
+                  hint="おすすめ8〜12"
+                  valueText={`${rules.maxPlayers}人`}
+                  decDisabled={rules.maxPlayers <= 4}
+                  incDisabled={rules.maxPlayers >= 20}
+                  onDec={() => patchRules({ maxPlayers: rules.maxPlayers - 1 })}
+                  onInc={() => patchRules({ maxPlayers: rules.maxPlayers + 1 })}
+                />
+                <StepperRow
+                  label="2. イタズラ屋"
+                  valueText={`${rules.pranksterCount}人`}
+                  decDisabled={rules.pranksterCount <= 1}
+                  incDisabled={rules.pranksterCount >= maxPrank}
+                  onDec={() => patchRules({ pranksterCount: rules.pranksterCount - 1 })}
+                  onInc={() => patchRules({ pranksterCount: rules.pranksterCount + 1 })}
+                />
+                <StepperRow
+                  label="3. 新聞部"
+                  valueText={`${rules.newspaperCount}人`}
+                  decDisabled={rules.newspaperCount <= 0}
+                  incDisabled={rules.newspaperCount >= maxSpec}
+                  onDec={() => patchRules({ newspaperCount: rules.newspaperCount - 1 })}
+                  onInc={() => patchRules({ newspaperCount: rules.newspaperCount + 1 })}
+                />
+                <StepperRow
+                  label="3. 占い師"
+                  valueText={`${rules.seerCount}人`}
+                  decDisabled={rules.seerCount <= 0}
+                  incDisabled={rules.seerCount >= maxSpec}
+                  onDec={() => patchRules({ seerCount: rules.seerCount - 1 })}
+                  onInc={() => patchRules({ seerCount: rules.seerCount + 1 })}
+                />
+                <StepperRow
+                  label="4. 個人タスク数"
+                  valueText={`${rules.taskCount}個`}
+                  decDisabled={rules.taskCount <= 3}
+                  incDisabled={rules.taskCount >= 10}
+                  onDec={() => patchRules({ taskCount: rules.taskCount - 1 })}
+                  onInc={() => patchRules({ taskCount: rules.taskCount + 1 })}
+                />
+                <StepperRow
+                  label="5. 反省文CD"
+                  valueText={`${rules.killCooldownSec}秒`}
+                  decDisabled={rules.killCooldownSec <= 10}
+                  incDisabled={rules.killCooldownSec >= 45}
+                  onDec={() => patchRules({ killCooldownSec: rules.killCooldownSec - 5 })}
+                  onInc={() => patchRules({ killCooldownSec: rules.killCooldownSec + 5 })}
+                />
 
-              {/* 3. Max Players, Task Count & Difficulty */}
-              <div className="space-y-3">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div className="flex items-center gap-4">
-                    <span className="w-20 text-[#f1efea]/70 text-sm">参加人数</span>
-                    <button
-                      type="button"
-                      onClick={() => onUpdateRules({ ...rules, maxPlayers: Math.max(4, rules.maxPlayers - 1) })}
-                      className="h-8 w-8 rounded border border-[#f1efea]/30 hover:bg-white/10 cursor-pointer"
-                    >
-                      −
-                    </button>
-                    <span className="w-10 text-center font-mono-code text-lg text-[#f5ce52] font-semibold">
-                      {rules.maxPlayers}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onUpdateRules({ ...rules, maxPlayers: Math.min(20, rules.maxPlayers + 1) })}
-                      className="h-8 w-8 rounded border border-[#f1efea]/30 hover:bg-white/10 cursor-pointer"
-                    >
-                      ＋
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-4">
-                    <span className="w-20 text-[#f1efea]/70 text-sm">タスク数</span>
-                    <button
-                      type="button"
-                      onClick={() => onUpdateRules({ ...rules, taskCount: Math.max(3, rules.taskCount - 1) })}
-                      className="h-8 w-8 rounded border border-[#f1efea]/30 hover:bg-white/10 cursor-pointer"
-                    >
-                      −
-                    </button>
-                    <span className="w-10 text-center font-mono-code text-lg text-[#f5ce52] font-semibold">
-                      {rules.taskCount}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onUpdateRules({ ...rules, taskCount: Math.min(20, rules.taskCount + 1) })}
-                      className="h-8 w-8 rounded border border-[#f1efea]/30 hover:bg-white/10 cursor-pointer"
-                    >
-                      ＋
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-5">
-                  <span className="w-24 shrink-0 text-[#f1efea]/70 text-sm">タスク難易度</span>
-                  <div className="flex flex-wrap gap-x-6 gap-y-1.5">
-                    {(
-                      [
-                        ['easy', 'Easy（ゆったり）'],
-                        ['normal', 'Normal（標準）'],
-                        ['hard', 'Hard（手応え）'],
-                      ] as [TaskDifficulty, string][]
-                    ).map(([id, label]) => (
+                {/* 6. Kill Range */}
+                <div className="flex items-center justify-between gap-2 py-2 border-b border-[#f1efea]/10">
+                  <span className="text-[13px] text-[#f1efea]/90">6. キル射程</span>
+                  <div className="flex items-center gap-4 text-sm">
+                    {(['short', 'normal', 'long'] as KillRangeId[]).map((r) => (
                       <button
-                        key={id}
+                        key={r}
                         type="button"
-                        data-testid={`difficulty-${id}`}
-                        onClick={() => onUpdateRules({ ...rules, taskDifficulty: id })}
-                        className={`pb-0.5 text-sm text-left transition-colors cursor-pointer ${
-                          (rules.taskDifficulty ?? 'normal') === id
-                            ? 'chalk-active font-semibold'
-                            : 'text-[#f1efea]/80 hover:text-[#f5ce52]'
+                        onClick={() => patchRules({ killRange: r })}
+                        className={`pb-0.5 cursor-pointer transition-colors ${
+                          rules.killRange === r ? 'chalk-selected font-bold' : 'text-[#f1efea]/80 hover:text-[#f5ce52]'
                         }`}
                       >
-                        {label}
+                        {killRangeLabel(r)}
                       </button>
                     ))}
                   </div>
                 </div>
               </div>
 
-              {/* 4. Role Counts (mode-specific) */}
-              <div className="border-t border-[#f1efea]/18 pt-4">
-                <div className="text-xs text-[#f1efea]/65 mb-2.5">
-                  役職人数（生徒は自動調整：{Math.max(0, validation.studentCount)}人）
+              {/* RIGHT COLUMN: Vision, Emergency, Timers, Toggles, AI */}
+              <div>
+                <StepperRow
+                  label="7. 生徒の視界"
+                  valueText={`${rules.studentVision.toFixed(2)}x`}
+                  decDisabled={rules.studentVision <= 0.5}
+                  incDisabled={rules.studentVision >= 1.5}
+                  onDec={() => patchRules({ studentVision: rules.studentVision - 0.25 })}
+                  onInc={() => patchRules({ studentVision: rules.studentVision + 0.25 })}
+                />
+                <StepperRow
+                  label="7. イタズラ屋視界"
+                  valueText={`${rules.pranksterVision.toFixed(2)}x`}
+                  decDisabled={rules.pranksterVision <= 0.5}
+                  incDisabled={rules.pranksterVision >= 1.5}
+                  onDec={() => patchRules({ pranksterVision: rules.pranksterVision - 0.25 })}
+                  onInc={() => patchRules({ pranksterVision: rules.pranksterVision + 0.25 })}
+                />
+                <StepperRow
+                  label="8. 緊急会議回数"
+                  valueText={`${rules.emergencyUses}回`}
+                  decDisabled={rules.emergencyUses <= 0}
+                  incDisabled={rules.emergencyUses >= 3}
+                  onDec={() => patchRules({ emergencyUses: rules.emergencyUses - 1 })}
+                  onInc={() => patchRules({ emergencyUses: rules.emergencyUses + 1 })}
+                />
+                <StepperRow
+                  label="8. 緊急CD"
+                  valueText={`${rules.emergencyCooldownSec}秒`}
+                  decDisabled={rules.emergencyCooldownSec <= 10}
+                  incDisabled={rules.emergencyCooldownSec >= 30}
+                  onDec={() => patchRules({ emergencyCooldownSec: rules.emergencyCooldownSec - 5 })}
+                  onInc={() => patchRules({ emergencyCooldownSec: rules.emergencyCooldownSec + 5 })}
+                />
+                <StepperRow
+                  label="9. 議論時間"
+                  valueText={`${rules.discussionSec}秒`}
+                  decDisabled={rules.discussionSec <= 15}
+                  incDisabled={rules.discussionSec >= 120}
+                  onDec={() => patchRules({ discussionSec: rules.discussionSec - 15 })}
+                  onInc={() => patchRules({ discussionSec: rules.discussionSec + 15 })}
+                />
+                <StepperRow
+                  label="9. 投票時間"
+                  valueText={`${rules.votingSec}秒`}
+                  decDisabled={rules.votingSec <= 15}
+                  incDisabled={rules.votingSec >= 120}
+                  onDec={() => patchRules({ votingSec: rules.votingSec - 15 })}
+                  onInc={() => patchRules({ votingSec: rules.votingSec + 15 })}
+                />
+
+                {/* 10. Confirm Ejects */}
+                <div className="flex items-center justify-between gap-2 py-2 border-b border-[#f1efea]/10">
+                  <span className="text-[13px] text-[#f1efea]/90">10. 追放時の役職公開</span>
+                  <div className="flex items-center gap-4 text-sm">
+                    {([true, false] as boolean[]).map((val) => (
+                      <button
+                        key={String(val)}
+                        type="button"
+                        onClick={() => patchRules({ confirmEjects: val })}
+                        className={`pb-0.5 cursor-pointer ${
+                          rules.confirmEjects === val ? 'chalk-selected font-bold' : 'text-[#f1efea]/80 hover:text-[#f5ce52]'
+                        }`}
+                      >
+                        {val ? 'ON' : 'OFF'}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <div className="flex flex-wrap gap-x-6 gap-y-3">
-                  {[wolf, ...specials].map((rk) => (
-                    <div key={rk} className="flex items-center gap-2.5">
-                      <span className="text-sm text-[#f1efea]">{roleDisplayName(rk)}</span>
+
+                {/* 11. Anonymous Votes */}
+                <div className="flex items-center justify-between gap-2 py-2 border-b border-[#f1efea]/10">
+                  <span className="text-[13px] text-[#f1efea]/90">11. 匿名投票</span>
+                  <div className="flex items-center gap-4 text-sm">
+                    {([true, false] as boolean[]).map((val) => (
                       <button
+                        key={String(val)}
                         type="button"
-                        onClick={() => onUpdateRules(clampRoleCount(rules, rk, rules.roles[rk] - 1))}
-                        className="h-7 w-7 rounded border border-[#f1efea]/30 hover:bg-white/10 text-xs cursor-pointer"
+                        onClick={() => patchRules({ anonymousVotes: val })}
+                        className={`pb-0.5 cursor-pointer ${
+                          rules.anonymousVotes === val ? 'chalk-selected font-bold' : 'text-[#f1efea]/80 hover:text-[#f5ce52]'
+                        }`}
                       >
-                        −
+                        {val ? 'ON' : 'OFF'}
                       </button>
-                      <span className="w-5 text-center font-mono-code text-[#f5ce52] font-semibold">
-                        {rules.roles[rk]}
-                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 12. Task Bar Mode */}
+                <div className="flex items-center justify-between gap-2 py-2 border-b border-[#f1efea]/10">
+                  <span className="text-[13px] text-[#f1efea]/90">12. タスクバー反映</span>
+                  <div className="flex items-center gap-3.5 text-sm">
+                    {(['always', 'meeting', 'hidden'] as TaskBarMode[]).map((m) => (
                       <button
+                        key={m}
                         type="button"
-                        onClick={() => onUpdateRules(clampRoleCount(rules, rk, rules.roles[rk] + 1))}
-                        className="h-7 w-7 rounded border border-[#f1efea]/30 hover:bg-white/10 text-xs cursor-pointer"
+                        onClick={() => patchRules({ taskBarMode: m })}
+                        className={`pb-0.5 cursor-pointer ${
+                          rules.taskBarMode === m ? 'chalk-selected font-bold' : 'text-[#f1efea]/80 hover:text-[#f5ce52]'
+                        }`}
                       >
-                        ＋
+                        {taskBarModeLabel(m)}
                       </button>
-                    </div>
-                  ))}
+                    ))}
+                  </div>
+                </div>
+
+                {/* 13. CPU Difficulty */}
+                <div className="flex items-center justify-between gap-2 py-2">
+                  <span className="text-[13px] text-[#f1efea]/90">13. CPUの強さ</span>
+                  <div className="flex items-center gap-3.5 text-sm">
+                    {(['easy', 'normal', 'hard'] as CpuDifficulty[]).map((d) => (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => patchRules({ cpuDifficulty: d })}
+                        className={`pb-0.5 cursor-pointer ${
+                          rules.cpuDifficulty === d ? 'chalk-selected font-bold' : 'text-[#f1efea]/80 hover:text-[#f5ce52]'
+                        }`}
+                      >
+                        {cpuDifficultyLabel(d)}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
+            </div>
 
-              {validation.error && (
-                <p className="text-xs text-[#f2a679] bg-[#d4655a]/20 border border-[#d4655a]/40 rounded px-3 py-1.5">
-                  {validation.error}
-                </p>
-              )}
-
-              {/* Bottom chalk ledge buttons */}
-              <div className="flex items-center justify-between pt-3 border-t border-[#f1efea]/18">
+            {/* Footer ledge */}
+            <div className="px-5 sm:px-7 py-3.5 border-t border-[#f1efea]/20 bg-[#1e2d27]/75 flex flex-wrap items-center justify-between gap-3">
+              {validation.error ? (
+                <span className="text-xs text-[#f7b2aa]">{validation.error}</span>
+              ) : (
                 <button
                   type="button"
                   onClick={() => onToggleEditBoard(false)}
-                  className="px-4 py-2 text-xs text-[#f1efea]/75 hover:text-[#f1efea] cursor-pointer"
+                  className="text-xs text-[#f1efea]/78 hover:text-[#f1efea] cursor-pointer px-2 py-1"
                 >
                   教室に戻る
                 </button>
-                <button
-                  type="button"
-                  data-testid="confirm-rules"
-                  disabled={!validation.valid}
-                  onClick={onStartCountdown}
-                  className="px-7 py-2.5 rounded border-2 border-[#f5ce52] text-[#f5ce52] font-bold text-base hover:bg-[#f5ce52] hover:text-[#1e2d27] disabled:opacity-40 transition-colors cursor-pointer"
-                >
-                  決定
-                </button>
-              </div>
+              )}
+              <button
+                type="button"
+                data-testid="confirm-rules"
+                disabled={!validation.valid}
+                onClick={onStartCountdown}
+                className="px-7 py-2.5 rounded border-2 border-[#f5ce52] text-[#f5ce52] font-bold text-sm hover:bg-[#f5ce52] hover:text-[#1e2d27] disabled:opacity-40 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                決定（ゲーム開始）
+              </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* 10-Second Stylish Countdown Overlay */}
+      {/* 10-Second Chime Countdown Overlay */}
       {countdown !== null && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/45 pointer-events-auto">
-          <div className="flex flex-col items-center rounded-md bg-chalkboard border-[6px] border-[#73573e] px-12 py-8 shadow-2xl text-center">
-            <div className="text-xs tracking-[0.22em] text-[#f1efea]/75 mb-2">
-              GAME STARTING
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/48 pointer-events-auto">
+          <div className="flex flex-col items-center rounded-md bg-chalkboard border-[8px] border-[#73573e] px-14 py-9 shadow-2xl text-center">
+            <div className="text-xs tracking-[0.22em] text-[#f1efea]/72 mb-2">
+              放課後がはじまります
             </div>
             <div
               key={countdown}
-              className="font-mono-code text-7xl font-bold text-[#f5ce52] anim-countdown"
+              data-testid="countdown-value"
+              className="font-mono-code text-7xl font-bold text-[#f5ce52] anim-count tabular-nums"
             >
               {countdown}
-            </div>
-            <div className="mt-3 font-chalk text-sm text-[#f1efea]/85">
-              放課後がはじまります...
             </div>
             {isHost && (
               <button
                 type="button"
+                data-testid="cancel-countdown"
                 onClick={onCancelCountdown}
-                className="mt-5 px-4 py-1.5 rounded border border-[#f1efea]/30 text-xs text-[#f1efea]/80 hover:bg-white/10 cursor-pointer"
+                className="mt-6 px-5 py-1.5 rounded border border-[#f1efea]/30 text-xs text-[#f1efea]/85 hover:bg-white/10 transition-colors cursor-pointer"
               >
                 キャンセル
               </button>

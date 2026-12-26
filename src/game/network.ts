@@ -1,33 +1,37 @@
 import Peer, { DataConnection } from 'peerjs';
+import { NetMessage, PlayerAppearance, PublicSyncState } from './types';
 import {
-  NetMessage,
-  PlayerAppearance,
-  PublicSyncState,
-} from './types';
-import { generateRoomCode, normalizeRoomCode, toPeerId } from './rules';
+  generateRoomCode,
+  isValidRoomCode,
+  normalizeRoomCode,
+  roomCodeToPeerId,
+} from './rules';
 
 export interface NetworkCallbacks {
-  onHostMessage?: (peerId: string, msg: NetMessage) => void;
-  onClientMessage?: (msg: NetMessage) => void;
-  onPeerJoin?: (peerId: string) => void;
-  onPeerLeave?: (peerId: string) => void;
-  onHostLost?: () => void;
-  onError?: (message: string) => void;
+  onHostMessage: (peerId: string, msg: NetMessage) => void;
+  onClientMessage: (msg: NetMessage) => void;
+  onPeerLeave: (peerId: string) => void;
+  onHostLost: () => void;
+  onError: (msg: string) => void;
 }
 
 /**
- * Host-authoritative PeerJS transport (`schoolwolf-v1-XXXXXX`).
- * Solo mode never opens a PeerJS connection.
+ * Host-authoritative PeerJS 1.5.4 transport manager.
+ * - Uses `schoolwolf2d-XXXXXX` IDs to avoid collisions.
+ * - Separates public broadcasts from targeted private messages (sendToClient).
+ * - Supports movement throttling (14Hz + quantized coordinates) for smooth 20-player sync.
  */
 export class PeerNetwork {
   private peer: Peer | null = null;
-  private connections: Map<string, DataConnection> = new Map();
   private hostConn: DataConnection | null = null;
+  private clientConns = new Map<string, DataConnection>();
+  private callbacks: NetworkCallbacks;
+  private lastMoveSentMs = 0;
+
   public isHost = false;
   public isSolo = true;
-  public localPeerId = 'local-host';
   public roomCode = '';
-  private callbacks: NetworkCallbacks;
+  public localPeerId = 'local-host';
 
   constructor(callbacks: NetworkCallbacks) {
     this.callbacks = callbacks;
@@ -35,220 +39,227 @@ export class PeerNetwork {
 
   public startSolo(): string {
     this.destroy();
-    this.isSolo = true;
     this.isHost = true;
+    this.isSolo = true;
+    this.roomCode = ''; // Never exposed in solo UI
     this.localPeerId = 'local-host';
-    this.roomCode = generateRoomCode();
-    return this.roomCode;
+    return '';
   }
 
-  public hostRoom(): Promise<string> {
+  public async hostRoom(): Promise<string> {
     this.destroy();
-    this.isSolo = false;
     this.isHost = true;
-    const code = generateRoomCode();
-    this.roomCode = code;
-    const fullId = toPeerId(code);
+    this.isSolo = false;
 
-    return new Promise((resolve, reject) => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const code = generateRoomCode();
+      const id = roomCodeToPeerId(code);
+      try {
+        await this.openPeerWithId(id);
+        this.roomCode = code;
+        this.localPeerId = id;
+        this.bindHostEvents();
+        return code;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (attempt === 4 || !/taken|unavailable/i.test(msg)) {
+          throw new Error('ルームの作成に失敗しました。通信環境をご確認ください。');
+        }
+      }
+    }
+    throw new Error('ルームコードを確保できませんでした。');
+  }
+
+  public async joinRoom(
+    rawCode: string,
+    name: string,
+    appearance: PlayerAppearance
+  ): Promise<string> {
+    const code = normalizeRoomCode(rawCode);
+    if (!isValidRoomCode(code)) {
+      throw new Error('6桁のルームコード（0・O・1・Iを除く英数字）を入力してください。');
+    }
+
+    this.destroy();
+    this.isHost = false;
+    this.isSolo = false;
+    this.roomCode = code;
+
+    await this.openPeerWithId(undefined);
+    if (!this.peer) throw new Error('PeerJSの初期化に失敗しました。');
+    this.localPeerId = this.peer.id;
+
+    const hostId = roomCodeToPeerId(code);
+    await new Promise<void>((resolve, reject) => {
       let settled = false;
       const timer = window.setTimeout(() => {
         if (!settled) {
           settled = true;
-          reject(new Error('通信サーバーへの接続がタイムアウトしました。'));
+          reject(new Error('ホストへ接続できませんでした。コードをご確認ください。'));
         }
-      }, 10000);
+      }, 9000);
 
-      try {
-        const peer = new Peer(fullId, { debug: 0 });
-        this.peer = peer;
+      const conn = this.peer!.connect(hostId, { reliable: true });
+      this.hostConn = conn;
 
-        peer.on('open', (id) => {
-          if (settled) return;
+      conn.on('open', () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        conn.send({ type: 'join_request', name, appearance } satisfies NetMessage);
+        resolve();
+      });
+
+      conn.on('data', (raw) => {
+        const msg = raw as NetMessage;
+        if (msg.type === 'host_closing') {
+          this.callbacks.onHostLost();
+          return;
+        }
+        this.callbacks.onClientMessage(msg);
+      });
+
+      conn.on('close', () => {
+        if (!this.isSolo && !this.isHost) {
+          this.callbacks.onHostLost();
+        }
+      });
+
+      conn.on('error', () => {
+        if (!settled) {
           settled = true;
           window.clearTimeout(timer);
-          this.localPeerId = id;
-          resolve(code);
-        });
+          reject(new Error('接続中にエラーが発生しました。'));
+        }
+      });
+    });
 
-        peer.on('connection', (conn) => {
-          this.connections.set(conn.peer, conn);
-          conn.on('open', () => {
-            this.callbacks.onPeerJoin?.(conn.peer);
-          });
-          conn.on('data', (raw) => {
-            const msg = raw as NetMessage;
-            if (msg && typeof msg === 'object' && 'type' in msg) {
-              this.callbacks.onHostMessage?.(conn.peer, msg);
-            }
-          });
-          const handleClose = () => {
-            if (this.connections.has(conn.peer)) {
-              this.connections.delete(conn.peer);
-              this.callbacks.onPeerLeave?.(conn.peer);
-            }
-          };
-          conn.on('close', handleClose);
-          conn.on('error', handleClose);
-        });
+    return code;
+  }
 
-        peer.on('error', (err) => {
-          const msg =
-            err.type === 'unavailable-id'
-              ? 'ルームコードが重複しました。もう一度お試しください。'
-              : '通信エラーが発生しました。ネットワークを確認してください。';
-          if (!settled) {
-            settled = true;
-            window.clearTimeout(timer);
-            reject(new Error(msg));
-          } else {
-            this.callbacks.onError?.(msg);
+  private openPeerWithId(id: string | undefined): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const peer = id ? new Peer(id) : new Peer();
+      let settled = false;
+      const timeout = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            peer.destroy();
+          } catch {
+            // noop
           }
-        });
-      } catch {
-        window.clearTimeout(timer);
-        reject(new Error('PeerJSの初期化に失敗しました。'));
-      }
+          reject(new Error('PeerJSシグナリングサーバーへの接続がタイムアウトしました。'));
+        }
+      }, 9000);
+
+      peer.on('open', () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeout);
+        this.peer = peer;
+        resolve();
+      });
+
+      peer.on('error', (err) => {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timeout);
+          try {
+            peer.destroy();
+          } catch {
+            // noop
+          }
+          reject(err);
+        } else {
+          this.callbacks.onError('通信接続が不安定になっています。');
+        }
+      });
     });
   }
 
-  public joinRoom(rawCode: string, name: string, appearance: PlayerAppearance): Promise<string> {
-    this.destroy();
-    this.isSolo = false;
-    this.isHost = false;
-    const code = normalizeRoomCode(rawCode);
-    this.roomCode = code;
-    const targetId = toPeerId(code);
-
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const timer = window.setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          this.destroy();
-          reject(new Error('ルームが見つかりません。コードを確認してください。'));
-        }
-      }, 10000);
-
-      try {
-        const peer = new Peer({ debug: 0 });
-        this.peer = peer;
-
-        peer.on('open', (id) => {
-          this.localPeerId = id;
-          const conn = peer.connect(targetId, { reliable: true });
-          this.hostConn = conn;
-
-          conn.on('open', () => {
-            if (settled) return;
-            settled = true;
-            window.clearTimeout(timer);
-            conn.send({ type: 'join_request', name, appearance } satisfies NetMessage);
-            resolve(code);
-          });
-
-          conn.on('data', (raw) => {
-            const msg = raw as NetMessage;
-            if (msg && typeof msg === 'object' && 'type' in msg) {
-              if (msg.type === 'host_closing') {
-                this.callbacks.onHostLost?.();
-              } else {
-                this.callbacks.onClientMessage?.(msg);
-              }
-            }
-          });
-
-          conn.on('close', () => {
-            this.callbacks.onHostLost?.();
-          });
-
-          conn.on('error', () => {
-            if (!settled) {
-              settled = true;
-              window.clearTimeout(timer);
-              reject(new Error('ホストへの接続に失敗しました。'));
-            } else {
-              this.callbacks.onHostLost?.();
-            }
-          });
-        });
-
-        peer.on('error', (err) => {
-          const msg =
-            err.type === 'peer-unavailable'
-              ? '指定したルームコードは見つかりませんでした。'
-              : 'ルーム接続中にエラーが発生しました。';
-          if (!settled) {
-            settled = true;
-            window.clearTimeout(timer);
-            this.destroy();
-            reject(new Error(msg));
-          } else {
-            this.callbacks.onError?.(msg);
-          }
-        });
-      } catch {
-        window.clearTimeout(timer);
-        reject(new Error('PeerJSの初期化に失敗しました。'));
-      }
+  private bindHostEvents() {
+    if (!this.peer) return;
+    this.peer.on('connection', (conn) => {
+      conn.on('open', () => {
+        this.clientConns.set(conn.peer, conn);
+      });
+      conn.on('data', (raw) => {
+        this.callbacks.onHostMessage(conn.peer, raw as NetMessage);
+      });
+      conn.on('close', () => {
+        this.clientConns.delete(conn.peer);
+        this.callbacks.onPeerLeave(conn.peer);
+      });
+      conn.on('error', () => {
+        this.clientConns.delete(conn.peer);
+        this.callbacks.onPeerLeave(conn.peer);
+      });
     });
   }
 
   public broadcastState(state: PublicSyncState) {
-    if (this.isSolo || !this.isHost) return;
-    // Strip secret roles AND filter ghost-only chat strictly per recipient!
-    const playersSanitized = state.players.map((p) => ({
-      ...p,
-      role: state.screen === 'gameover' ? p.role : undefined,
-    }));
-    const aliveOnlyChat = state.chat.filter((m) => !m.ghostOnly);
-    for (const [peerId, conn] of this.connections.entries()) {
-      if (!conn.open) continue;
-      const recipient = state.players.find((p) => p.id === peerId);
-      const isGhost = recipient ? !recipient.alive : false;
-      const sanitized: PublicSyncState = {
-        ...state,
-        players: playersSanitized,
-        chat: isGhost || state.screen === 'gameover' ? state.chat : aliveOnlyChat,
-      };
-      conn.send({ type: 'state_sync', state: sanitized } satisfies NetMessage);
+    if (!this.isHost || this.isSolo) return;
+    const packet: NetMessage = { type: 'state_sync', state };
+    for (const conn of this.clientConns.values()) {
+      if (conn.open) conn.send(packet);
     }
   }
 
   public sendToClient(peerId: string, msg: NetMessage) {
-    if (this.isSolo) return;
-    const conn = this.connections.get(peerId);
-    if (conn && conn.open) {
-      conn.send(msg);
-    }
+    if (!this.isHost || this.isSolo) return;
+    const conn = this.clientConns.get(peerId);
+    if (conn && conn.open) conn.send(msg);
   }
 
   public sendToHost(msg: NetMessage) {
-    if (this.isSolo || this.isHost) return;
+    if (this.isHost || this.isSolo) return;
     if (this.hostConn && this.hostConn.open) {
       this.hostConn.send(msg);
     }
   }
 
+  /** Throttled & quantized player position update (~14Hz max). */
+  public sendThrottledMove(x: number, y: number, facing: number, moving: boolean, editingBoard: boolean) {
+    if (this.isHost || this.isSolo) return;
+    const now = performance.now();
+    if (now - this.lastMoveSentMs < 72) return;
+    this.lastMoveSentMs = now;
+    this.sendToHost({
+      type: 'player_move',
+      x: Math.round(x * 10) / 10,
+      y: Math.round(y * 10) / 10,
+      facing: facing < 0 ? -1 : 1,
+      moving,
+      editingBoard,
+    });
+  }
+
   public notifyClosingAndDestroy() {
-    if (!this.isSolo && this.isHost) {
-      const msg: NetMessage = { type: 'host_closing' };
-      for (const conn of this.connections.values()) {
-        if (conn.open) conn.send(msg);
+    if (this.isHost && !this.isSolo) {
+      const bye: NetMessage = { type: 'host_closing' };
+      for (const conn of this.clientConns.values()) {
+        if (conn.open) {
+          try {
+            conn.send(bye);
+          } catch {
+            // noop
+          }
+        }
       }
     }
     this.destroy();
   }
 
   public destroy() {
-    this.connections.forEach((c) => {
+    for (const conn of this.clientConns.values()) {
       try {
-        c.close();
+        conn.close();
       } catch {
         // noop
       }
-    });
-    this.connections.clear();
+    }
+    this.clientConns.clear();
     if (this.hostConn) {
       try {
         this.hostConn.close();
