@@ -1,18 +1,29 @@
 import Peer, { DataConnection } from 'peerjs';
-import { NetMessage, PlayerAppearance, PublicSyncState } from './types';
+import { NetMessage, PhotoEvidence, PhotoMeta, PlayerAppearance, PublicSyncState } from './types';
 import {
   generateRoomCode,
   isValidRoomCode,
   normalizeRoomCode,
   roomCodeToPeerId,
 } from './rules';
+import { PHOTO_CHUNK_CHAR_SIZE, splitStringIntoChunks } from './gameLogic';
 
 export interface NetworkCallbacks {
   onHostMessage: (peerId: string, msg: NetMessage) => void;
   onClientMessage: (msg: NetMessage) => void;
+  onHostPhoto: (peerId: string, photo: PhotoEvidence) => void;
+  onClientPhoto: (photo: PhotoEvidence) => void;
   onPeerLeave: (peerId: string) => void;
   onHostLost: () => void;
   onError: (msg: string) => void;
+}
+
+interface PendingPhotoBuffer {
+  meta: PhotoMeta;
+  totalChunks: number;
+  receivedCount: number;
+  chunks: string[];
+  startedAt: number;
 }
 
 /**
@@ -25,6 +36,7 @@ export class PeerNetwork {
   private peer: Peer | null = null;
   private hostConn: DataConnection | null = null;
   private clientConns = new Map<string, DataConnection>();
+  private photoBuffers = new Map<string, PendingPhotoBuffer>();
   private callbacks: NetworkCallbacks;
   private lastMoveSentMs = 0;
 
@@ -116,6 +128,7 @@ export class PeerNetwork {
           this.callbacks.onHostLost();
           return;
         }
+        if (this.ingestPhotoChunk(msg, null)) return;
         this.callbacks.onClientMessage(msg);
       });
 
@@ -185,7 +198,9 @@ export class PeerNetwork {
         this.clientConns.set(conn.peer, conn);
       });
       conn.on('data', (raw) => {
-        this.callbacks.onHostMessage(conn.peer, raw as NetMessage);
+        const msg = raw as NetMessage;
+        if (this.ingestPhotoChunk(msg, conn.peer)) return;
+        this.callbacks.onHostMessage(conn.peer, msg);
       });
       conn.on('close', () => {
         this.clientConns.delete(conn.peer);
@@ -219,8 +234,114 @@ export class PeerNetwork {
     }
   }
 
+  /** Send an evidence JPEG safely split into ~20KB chunks over WebRTC. */
+  public sendPhotoChunkedToHost(photo: PhotoEvidence) {
+    if (this.isHost || this.isSolo) return;
+    if (!this.hostConn || !this.hostConn.open) return;
+    this.sendPhotoOverConn(this.hostConn, photo);
+  }
+
+  /** Host broadcasts a submitted evidence JPEG safely to all connected peers (incl. ghosts). */
+  public broadcastPhotoChunked(photo: PhotoEvidence) {
+    if (!this.isHost || this.isSolo) return;
+    for (const conn of this.clientConns.values()) {
+      if (conn.open) {
+        this.sendPhotoOverConn(conn, photo);
+      }
+    }
+  }
+
+  /** Host sends a photo directly to a single peer (e.g. late sync). */
+  public sendPhotoToClient(peerId: string, photo: PhotoEvidence) {
+    if (!this.isHost || this.isSolo) return;
+    const conn = this.clientConns.get(peerId);
+    if (conn && conn.open) {
+      this.sendPhotoOverConn(conn, photo);
+    }
+  }
+
+  private sendPhotoOverConn(conn: DataConnection, photo: PhotoEvidence) {
+    const { dataUrl, ...meta } = photo;
+    const chunks = splitStringIntoChunks(dataUrl, PHOTO_CHUNK_CHAR_SIZE);
+    const transferId = `${photo.id}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    try {
+      conn.send({
+        type: 'photo_chunk_start',
+        transferId,
+        meta,
+        totalChunks: chunks.length,
+      } satisfies NetMessage);
+      for (let i = 0; i < chunks.length; i++) {
+        conn.send({
+          type: 'photo_chunk',
+          transferId,
+          idx: i,
+          chunk: chunks[i],
+        } satisfies NetMessage);
+      }
+    } catch {
+      // ignore transient channel close
+    }
+  }
+
+  private ingestPhotoChunk(msg: NetMessage, fromPeerId: string | null): boolean {
+    const now = Date.now();
+    // Prune stale incomplete transfers older than 30s.
+    for (const [k, buf] of this.photoBuffers.entries()) {
+      if (now - buf.startedAt > 30_000) {
+        this.photoBuffers.delete(k);
+      }
+    }
+
+    if (msg.type === 'photo_chunk_start') {
+      if (msg.totalChunks <= 0 || msg.totalChunks > 64) return true;
+      this.photoBuffers.set(msg.transferId, {
+        meta: msg.meta,
+        totalChunks: msg.totalChunks,
+        receivedCount: 0,
+        chunks: new Array<string>(msg.totalChunks).fill(''),
+        startedAt: now,
+      });
+      return true;
+    }
+
+    if (msg.type === 'photo_chunk') {
+      const buf = this.photoBuffers.get(msg.transferId);
+      if (!buf) return true;
+      if (msg.idx < 0 || msg.idx >= buf.totalChunks) return true;
+      if (buf.chunks[msg.idx] === '') {
+        buf.chunks[msg.idx] = msg.chunk;
+        buf.receivedCount += 1;
+      }
+      if (buf.receivedCount === buf.totalChunks) {
+        this.photoBuffers.delete(msg.transferId);
+        const dataUrl = buf.chunks.join('');
+        const photo: PhotoEvidence = {
+          ...buf.meta,
+          dataUrl,
+          sizeBytes: Math.round((dataUrl.length * 3) / 4),
+        };
+        if (fromPeerId) {
+          this.callbacks.onHostPhoto(fromPeerId, photo);
+        } else {
+          this.callbacks.onClientPhoto(photo);
+        }
+      }
+      return true;
+    }
+
+    return false;
+  }
+
   /** Throttled & quantized player position update (~14Hz max). */
-  public sendThrottledMove(x: number, y: number, facing: number, moving: boolean, editingBoard: boolean) {
+  public sendThrottledMove(
+    x: number,
+    y: number,
+    facing: number,
+    moving: boolean,
+    editingBoard: boolean,
+    carryingTaskId?: string | null
+  ) {
     if (this.isHost || this.isSolo) return;
     const now = performance.now();
     if (now - this.lastMoveSentMs < 72) return;
@@ -232,6 +353,7 @@ export class PeerNetwork {
       facing: facing < 0 ? -1 : 1,
       moving,
       editingBoard,
+      carryingTaskId,
     });
   }
 
@@ -260,6 +382,7 @@ export class PeerNetwork {
       }
     }
     this.clientConns.clear();
+    this.photoBuffers.clear();
     if (this.hostConn) {
       try {
         this.hostConn.close();

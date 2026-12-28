@@ -34,6 +34,8 @@ test('defaultRules are valid and sanitizeRules enforces 4..20 player and role ca
   assert.equal(def.killCooldownSec, 25);
   assert.equal(def.studentVision, 1.0);
   assert.equal(def.pranksterVision, 1.25);
+  assert.equal(def.discussionSec, 30);
+  assert.equal(def.votingSec, 60);
 
   const clampedSmall = sanitizeRules({
     ...def,
@@ -61,8 +63,12 @@ test('defaultRules are valid and sanitizeRules enforces 4..20 player and role ca
   assert.equal(clampedSmall.pranksterVision, 0.5);
   assert.equal(clampedSmall.emergencyUses, 3);
   assert.equal(clampedSmall.emergencyCooldownSec, 10);
-  assert.equal(clampedSmall.discussionSec, 120);
+  assert.equal(clampedSmall.discussionSec, 180);
   assert.equal(clampedSmall.votingSec, 15);
+
+  const zeroDisc = sanitizeRules({ ...def, discussionSec: 0, votingSec: 240 });
+  assert.equal(zeroDisc.discussionSec, 0);
+  assert.equal(zeroDisc.votingSec, 180);
 
   const big = sanitizeRules({ ...def, maxPlayers: 25, pranksterCount: 3, newspaperCount: 2, seerCount: 2 });
   assert.equal(big.maxPlayers, 20);

@@ -6,8 +6,10 @@ import {
   Copy,
   Crown,
   LogOut,
+  Map as MapIcon,
   MessageSquare,
   Send,
+  Shirt,
   SlidersHorizontal,
   Volume2,
   VolumeX,
@@ -18,10 +20,13 @@ import {
   CpuDifficulty,
   KillRangeId,
   LobbyRules,
+  MapId,
   PlayerState,
   TaskBarMode,
 } from '../game/types';
 import {
+  DISCUSSION_TIME_PRESETS,
+  MAP_LABELS,
   cpuDifficultyLabel,
   killRangeLabel,
   maxPrankstersForPlayers,
@@ -41,11 +46,16 @@ interface Props {
   chat: ChatMessage[];
   countdown: number | null;
   editingBoard: boolean;
+  customizerOpen: boolean;
+  isTouchMode: boolean;
+  hasMoved: boolean;
   onToggleMute: () => void;
   onToggleEditBoard: (open: boolean) => void;
+  onOpenCustomizer: () => void;
   onUpdateRules: (next: LobbyRules) => void;
   onStartCountdown: () => void;
   onCancelCountdown: () => void;
+  onQuickEnterSchool?: () => void;
   onSendChat: (text: string) => void;
   onLeave: () => void;
 }
@@ -100,11 +110,16 @@ export const LobbyHUD: React.FC<Props> = ({
   chat,
   countdown,
   editingBoard,
+  customizerOpen,
+  isTouchMode,
+  hasMoved,
   onToggleMute,
   onToggleEditBoard,
+  onOpenCustomizer,
   onUpdateRules,
   onStartCountdown,
   onCancelCountdown,
+  onQuickEnterSchool,
   onSendChat,
   onLeave,
 }) => {
@@ -181,24 +196,24 @@ export const LobbyHUD: React.FC<Props> = ({
       </div>
 
       {/* TOP LEFT: Compact Participants (up to 20) + Collapsible Chat */}
-      <div className="fixed top-4 left-4 w-72 max-w-[calc(100vw-2rem)] flex flex-col gap-2 pointer-events-auto">
-        <div className="glass-panel rounded-md px-3 py-2.5">
-          <div className="flex items-center justify-between text-[11px] mb-1.5">
-            <span className="font-bold text-[#f1efea] tabular-nums">
+      <div className="fixed top-4 left-4 w-[calc(100vw-168px)] sm:w-72 max-w-72 flex flex-col gap-2 pointer-events-auto">
+        <div className="glass-panel rounded-md px-2.5 sm:px-3 py-2 sm:py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 text-[11px] mb-1">
+            <span className="font-bold text-[#f1efea] tabular-nums whitespace-nowrap">
               参加者 {players.length} / {rules.maxPlayers}
             </span>
-            <span className="text-[#f5ce52]">
+            <span className="text-[10px] sm:text-[11px] text-[#f5ce52] whitespace-nowrap">
               {isSolo ? 'ソロ・AI自動補完' : 'オンライン'}
             </span>
           </div>
-          <div className="max-h-20 overflow-y-auto school-scroll flex flex-wrap gap-x-2.5 gap-y-1 text-[11px] text-[#f1efea]/90">
+          <div className="max-h-14 sm:max-h-20 overflow-y-auto school-scroll flex flex-wrap gap-x-2 gap-y-1 text-[10.5px] sm:text-[11px] text-[#f1efea]/90">
             {players.map((p) => (
               <span key={p.id} className="inline-flex items-center gap-1 whitespace-nowrap">
                 <span
                   className="inline-block h-2 w-2 rounded-full shrink-0"
                   style={{ backgroundColor: p.appearance.color }}
                 />
-                <span className="max-w-[84px] truncate">{p.name}</span>
+                <span className="max-w-[76px] sm:max-w-[84px] truncate">{p.name}</span>
                 {p.isHost && <Crown className="h-3 w-3 text-[#f5ce52]" />}
               </span>
             ))}
@@ -261,21 +276,60 @@ export const LobbyHUD: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* BOTTOM CENTER: Host Rule Settings Button */}
-      {!editingBoard && countdown === null && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 flex items-center gap-3 pointer-events-auto">
+      {/* Subtle desktop movement whisper (auto-dismisses once player walks) */}
+      {!editingBoard && !customizerOpen && countdown === null && !isTouchMode && !hasMoved && (
+        <div className="hidden sm:flex fixed bottom-6 left-6 glass-panel-soft rounded-md px-3.5 py-2 text-[11px] text-[#f1efea]/75 items-center gap-2 pointer-events-none">
+          <span className="font-mono-code font-bold text-[#f5ce52]">WASD</span>
+          <span>/</span>
+          <span className="font-mono-code font-bold text-[#f5ce52]">矢印</span>
+          <span>で教室を歩けます</span>
+        </div>
+      )}
+
+      {/* BOTTOM ACTION BAR: Customizer (Mirror) + Host Rule Settings (Chalkboard) */}
+      {!editingBoard && !customizerOpen && countdown === null && (
+        <div
+          className={`fixed bottom-6 flex items-center gap-2.5 pointer-events-auto ${
+            isTouchMode
+              ? 'right-4 flex-col items-end'
+              : 'left-1/2 -translate-x-1/2 flex-row'
+          }`}
+        >
+          <button
+            type="button"
+            data-testid="open-customizer"
+            onClick={onOpenCustomizer}
+            className="glass-panel flex items-center gap-2 h-11 sm:h-12 px-4 sm:px-5 rounded-md text-[#f1efea] hover:bg-[#222c3f] font-bold text-xs sm:text-sm border border-[#f1efea]/22 shadow-[0_12px_28px_rgba(10,14,22,0.45)] transition-transform duration-150 active:scale-[0.98] cursor-pointer whitespace-nowrap"
+          >
+            <Shirt className="h-4 w-4 text-[#f5ce52]" />
+            着替え（姿見）
+          </button>
+
           {isHost ? (
-            <button
-              type="button"
-              data-testid="open-blackboard"
-              onClick={() => onToggleEditBoard(true)}
-              className="flex items-center gap-2 h-12 px-7 rounded-md bg-[#283b33] hover:bg-[#31483f] text-[#f5ce52] font-bold text-sm border-2 border-[#73573e] shadow-[0_12px_28px_rgba(10,14,22,0.48)] transition-transform duration-150 active:scale-[0.98] cursor-pointer whitespace-nowrap"
-            >
-              <SlidersHorizontal className="h-4 w-4" />
-              ルール設定（黒板）
-            </button>
+            <>
+              <button
+                type="button"
+                data-testid="open-blackboard"
+                onClick={() => onToggleEditBoard(true)}
+                className="flex items-center gap-2 h-11 sm:h-12 px-5 sm:px-6 rounded-md bg-[#283b33] hover:bg-[#31483f] text-[#f5ce52] font-bold text-xs sm:text-sm border-2 border-[#73573e] shadow-[0_12px_28px_rgba(10,14,22,0.48)] transition-transform duration-150 active:scale-[0.98] cursor-pointer whitespace-nowrap"
+              >
+                <SlidersHorizontal className="h-4 w-4" />
+                ルール設定（黒板）
+              </button>
+              {isSolo && onQuickEnterSchool && (
+                <button
+                  type="button"
+                  data-testid="quick-enter-school"
+                  onClick={onQuickEnterSchool}
+                  className="flex items-center gap-2 h-11 sm:h-12 px-4 sm:px-5 rounded-md bg-[#f5ce52] hover:bg-[#f9d96f] text-[#1d2823] font-bold text-xs sm:text-sm shadow-[0_12px_28px_rgba(10,14,22,0.48)] transition-transform duration-150 active:scale-[0.98] cursor-pointer whitespace-nowrap"
+                >
+                  <MapIcon className="h-4 w-4" />
+                  校舎を歩く
+                </button>
+              )}
+            </>
           ) : (
-            <div className="glass-panel px-5 py-2.5 rounded-md text-xs text-[#f1efea]/88">
+            <div className="glass-panel px-4 py-2.5 rounded-md text-xs text-[#f1efea]/88 whitespace-nowrap">
               ホストが黒板でルールを調整中...
             </div>
           )}
@@ -343,13 +397,44 @@ export const LobbyHUD: React.FC<Props> = ({
                   onDec={() => patchRules({ seerCount: rules.seerCount - 1 })}
                   onInc={() => patchRules({ seerCount: rules.seerCount + 1 })}
                 />
+                <div className="flex items-center justify-between gap-2 py-1.5 border-b border-[#f1efea]/10">
+                  <span className="text-[13px] text-[#f1efea]/90">校舎マップ</span>
+                  <div className="flex flex-wrap justify-end gap-1">
+                    {(['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7'] as MapId[]).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        data-testid={`rule-map-${m}`}
+                        title={MAP_LABELS[m]}
+                        onClick={() => patchRules({ mapId: m })}
+                        className={`rounded px-1.5 py-0.5 font-mono-code text-[10.5px] font-bold transition-colors cursor-pointer ${
+                          rules.mapId === m
+                            ? 'bg-[#f5ce52] text-[#1d2823]'
+                            : 'border border-[#f1efea]/25 text-[#f1efea]/80 hover:border-[#f5ce52]/70'
+                        }`}
+                      >
+                        {m.toUpperCase()}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <StepperRow
-                  label="4. 個人タスク数"
-                  valueText={`${rules.taskCount}個`}
-                  decDisabled={rules.taskCount <= 3}
-                  incDisabled={rules.taskCount >= 10}
-                  onDec={() => patchRules({ taskCount: rules.taskCount - 1 })}
-                  onInc={() => patchRules({ taskCount: rules.taskCount + 1 })}
+                  label="4a. 共通タスク数"
+                  hint="全員同一ID"
+                  valueText={`${rules.commonTaskCount}個`}
+                  decDisabled={rules.commonTaskCount <= 0}
+                  incDisabled={rules.commonTaskCount >= 3}
+                  onDec={() => patchRules({ commonTaskCount: rules.commonTaskCount - 1 })}
+                  onInc={() => patchRules({ commonTaskCount: rules.commonTaskCount + 1 })}
+                />
+                <StepperRow
+                  label="4b. 個別タスク数"
+                  hint={`計${rules.commonTaskCount + rules.individualTaskCount}個/人`}
+                  valueText={`${rules.individualTaskCount}個`}
+                  decDisabled={rules.individualTaskCount <= 1}
+                  incDisabled={rules.individualTaskCount >= 10}
+                  onDec={() => patchRules({ individualTaskCount: rules.individualTaskCount - 1 })}
+                  onInc={() => patchRules({ individualTaskCount: rules.individualTaskCount + 1 })}
                 />
                 <StepperRow
                   label="5. 反省文CD"
@@ -414,21 +499,69 @@ export const LobbyHUD: React.FC<Props> = ({
                   onDec={() => patchRules({ emergencyCooldownSec: rules.emergencyCooldownSec - 5 })}
                   onInc={() => patchRules({ emergencyCooldownSec: rules.emergencyCooldownSec + 5 })}
                 />
+                {/* 9a. Discussion Time (0–180s) + Quick Presets */}
+                <div className="py-1.5 border-b border-[#f1efea]/10">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="text-[13px] text-[#f1efea]/90">9a. 投票までの時間</span>
+                      <span className="ml-1.5 text-[10.5px] text-[#f1efea]/55">
+                        （{rules.discussionSec === 0 ? '即投票' : '討論'}）
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={rules.discussionSec <= 0}
+                        onClick={() => patchRules({ discussionSec: rules.discussionSec - 15 })}
+                        aria-label="投票までの時間を減らす"
+                        className="h-7 w-7 rounded border border-[#f1efea]/30 text-[#f1efea] hover:bg-white/10 disabled:opacity-30 cursor-pointer flex items-center justify-center"
+                      >
+                        −
+                      </button>
+                      <span className="min-w-[54px] text-center font-mono-code text-sm font-semibold chalk-selected tabular-nums">
+                        {rules.discussionSec}秒
+                      </span>
+                      <button
+                        type="button"
+                        disabled={rules.discussionSec >= 180}
+                        onClick={() => patchRules({ discussionSec: rules.discussionSec + 15 })}
+                        aria-label="投票までの時間を増やす"
+                        className="h-7 w-7 rounded border border-[#f1efea]/30 text-[#f1efea] hover:bg-white/10 disabled:opacity-30 cursor-pointer flex items-center justify-center"
+                      >
+                        ＋
+                      </button>
+                    </div>
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {DISCUSSION_TIME_PRESETS.map((sec) => {
+                      const active = rules.discussionSec === sec;
+                      return (
+                        <button
+                          key={sec}
+                          type="button"
+                          data-testid={`preset-discussion-${sec}`}
+                          onClick={() => patchRules({ discussionSec: sec })}
+                          className={`rounded px-2 py-0.5 font-mono-code text-[11px] font-bold transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-[#f5ce52] text-[#1d2823]'
+                              : 'border border-[#f1efea]/25 text-[#f1efea]/85 hover:border-[#f5ce52]/70 hover:text-[#f5ce52]'
+                          }`}
+                        >
+                          {sec}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 <StepperRow
-                  label="9. 議論時間"
-                  valueText={`${rules.discussionSec}秒`}
-                  decDisabled={rules.discussionSec <= 15}
-                  incDisabled={rules.discussionSec >= 120}
-                  onDec={() => patchRules({ discussionSec: rules.discussionSec - 15 })}
-                  onInc={() => patchRules({ discussionSec: rules.discussionSec + 15 })}
-                />
-                <StepperRow
-                  label="9. 投票時間"
+                  label="9b. 投票できる時間"
                   valueText={`${rules.votingSec}秒`}
                   decDisabled={rules.votingSec <= 15}
-                  incDisabled={rules.votingSec >= 120}
+                  incDisabled={rules.votingSec >= 180}
                   onDec={() => patchRules({ votingSec: rules.votingSec - 15 })}
                   onInc={() => patchRules({ votingSec: rules.votingSec + 15 })}
+                  hint={`会議合計の目安：${rules.discussionSec + rules.votingSec}秒`}
                 />
 
                 {/* 10. Confirm Ejects */}

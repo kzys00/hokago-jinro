@@ -3,6 +3,7 @@ import {
   CpuPersonality,
   KillRangeId,
   LobbyRules,
+  MapId,
   PlayerAppearance,
   RoleId,
   TaskBarMode,
@@ -45,6 +46,9 @@ export function defaultRules(): LobbyRules {
     pranksterCount: 2,
     newspaperCount: 1,
     seerCount: 1,
+    mapId: 'm1',
+    commonTaskCount: 1,
+    individualTaskCount: 4,
     taskCount: 5,
     killCooldownSec: 25,
     killRange: 'normal',
@@ -52,13 +56,37 @@ export function defaultRules(): LobbyRules {
     pranksterVision: 1.25,
     emergencyUses: 1,
     emergencyCooldownSec: 15,
-    discussionSec: 45,
-    votingSec: 30,
+    discussionSec: 30,
+    votingSec: 60,
     confirmEjects: true,
     anonymousVotes: false,
     taskBarMode: 'always',
     cpuDifficulty: 'normal',
   };
+}
+
+export const DISCUSSION_TIME_PRESETS = [0, 15, 30, 45, 60, 90, 120, 180] as const;
+export const RULES_STORAGE_KEY = 'afterschool_rules_v1';
+
+export function loadSavedRules(): LobbyRules {
+  if (typeof window === 'undefined') return defaultRules();
+  try {
+    const raw = window.localStorage.getItem(RULES_STORAGE_KEY);
+    if (!raw) return defaultRules();
+    const parsed = JSON.parse(raw) as Partial<LobbyRules>;
+    return sanitizeRules({ ...defaultRules(), ...parsed });
+  } catch {
+    return defaultRules();
+  }
+}
+
+export function saveRules(rules: LobbyRules): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(RULES_STORAGE_KEY, JSON.stringify(sanitizeRules(rules)));
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 /** Max allowed pranksters scaled fairly by player count (4–20). */
@@ -96,20 +124,35 @@ export function sanitizeRules(input: LobbyRules): LobbyRules {
     clamp(input.seerCount, 0, Math.min(capEach, Math.max(0, remainingForSpecials - newspaperCount)))
   );
 
+  const validMaps: MapId[] = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7'];
+  const mapId: MapId = validMaps.includes(input.mapId) ? input.mapId : 'm1';
+  const commonTaskCount = Math.round(
+    clamp(typeof input.commonTaskCount === 'number' ? input.commonTaskCount : 1, 0, 3)
+  );
+  const fallbackInd =
+    typeof input.individualTaskCount === 'number'
+      ? input.individualTaskCount
+      : Math.max(1, (input.taskCount ?? 5) - commonTaskCount);
+  const individualTaskCount = Math.round(clamp(fallbackInd, 1, 10));
+  const taskCount = Math.round(clamp(commonTaskCount + individualTaskCount, 1, 13));
+
   return {
     maxPlayers,
     pranksterCount,
     newspaperCount,
     seerCount,
-    taskCount: Math.round(clamp(input.taskCount, 3, 10)),
+    mapId,
+    commonTaskCount,
+    individualTaskCount,
+    taskCount,
     killCooldownSec: Math.round(clamp(input.killCooldownSec, 10, 45)),
     killRange: input.killRange,
     studentVision: roundVision(input.studentVision),
     pranksterVision: roundVision(input.pranksterVision),
     emergencyUses: Math.round(clamp(input.emergencyUses, 0, 3)),
     emergencyCooldownSec: Math.round(clamp(input.emergencyCooldownSec, 10, 30)),
-    discussionSec: Math.round(clamp(input.discussionSec, 15, 120)),
-    votingSec: Math.round(clamp(input.votingSec, 15, 120)),
+    discussionSec: Math.round(clamp(input.discussionSec, 0, 180)),
+    votingSec: Math.round(clamp(input.votingSec, 15, 180)),
     confirmEjects: Boolean(input.confirmEjects),
     anonymousVotes: Boolean(input.anonymousVotes),
     taskBarMode: input.taskBarMode,
@@ -171,6 +214,16 @@ export function roleDisplayName(role: RoleId): string {
   if (role === 'seer') return '占い師';
   return '一般生徒';
 }
+
+export const MAP_LABELS: Record<MapId, string> = {
+  m1: 'Map 1 · 本校舎',
+  m2: 'Map 2 · 体育館',
+  m3: 'Map 3 · 屋上・天文台',
+  m4: 'Map 4 · 特別棟',
+  m5: 'Map 5 · 文化祭中庭',
+  m6: 'Map 6 · 旧校舎',
+  m7: 'Map 7 · 合宿所',
+};
 
 /** Deterministic secret role assignment (host-authoritative). */
 export function assignRoles(
@@ -241,21 +294,21 @@ const CPU_ROSTER: Array<{
   speedMul: number;
 }> = [
   { name: '蒼井 ミナ', toneLabel: '丁寧', behavior: 'patrol', genderPreset: 'female', hairStyle: 'ponytail', accessory: 'glasses', speedMul: 1.0 },
-  { name: '高橋 レン', toneLabel: 'クール', behavior: 'solo', genderPreset: 'male', hairStyle: 'parted', accessory: 'none', speedMul: 1.04 },
+  { name: '高橋 レン', toneLabel: 'クール', behavior: 'solo', genderPreset: 'male', hairStyle: 'wolf', accessory: 'none', speedMul: 1.04 },
   { name: '佐藤 ハル', toneLabel: '元気', behavior: 'task_rush', genderPreset: 'male', hairStyle: 'spiky', accessory: 'none', speedMul: 1.06 },
   { name: '鈴木 コハク', toneLabel: 'おっとり', behavior: 'buddy', genderPreset: 'female', hairStyle: 'wavy', accessory: 'hairpin', speedMul: 0.96 },
-  { name: '伊藤 ユイト', toneLabel: '優等生', behavior: 'patrol', genderPreset: 'male', hairStyle: 'short', accessory: 'armband', speedMul: 1.01 },
+  { name: '伊藤 ユイト', toneLabel: '優等生', behavior: 'patrol', genderPreset: 'male', hairStyle: 'two_block', accessory: 'armband', speedMul: 1.01 },
   { name: '渡辺 アオイ', toneLabel: '文系', behavior: 'solo', genderPreset: 'female', hairStyle: 'side_braid', accessory: 'glasses', speedMul: 0.95 },
-  { name: '山本 ソラ', toneLabel: '関西弁', behavior: 'buddy', genderPreset: 'male', hairStyle: 'fluffy', accessory: 'none', speedMul: 1.03 },
+  { name: '山本 ソラ', toneLabel: '関西弁', behavior: 'buddy', genderPreset: 'male', hairStyle: 'mash', accessory: 'none', speedMul: 1.03 },
   { name: '中村 ツムギ', toneLabel: '丁寧', behavior: 'task_rush', genderPreset: 'female', hairStyle: 'bun', accessory: 'hairpin', speedMul: 0.99 },
-  { name: '小林 リク', toneLabel: '元気', behavior: 'task_rush', genderPreset: 'male', hairStyle: 'short', accessory: 'none', speedMul: 1.05 },
+  { name: '小林 リク', toneLabel: '元気', behavior: 'task_rush', genderPreset: 'male', hairStyle: 'buzz', accessory: 'none', speedMul: 1.05 },
   { name: '加藤 ヒヨリ', toneLabel: 'おっとり', behavior: 'buddy', genderPreset: 'female', hairStyle: 'twintail', accessory: 'hairpin', speedMul: 0.97 },
-  { name: '吉田 ナギ', toneLabel: 'クール', behavior: 'patrol', genderPreset: 'neutral', hairStyle: 'parted', accessory: 'glasses', speedMul: 1.02 },
+  { name: '吉田 ナギ', toneLabel: 'クール', behavior: 'patrol', genderPreset: 'neutral', hairStyle: 'swept', accessory: 'glasses', speedMul: 1.02 },
   { name: '山田 フウカ', toneLabel: '文系', behavior: 'solo', genderPreset: 'female', hairStyle: 'bob', accessory: 'none', speedMul: 0.98 },
-  { name: '佐々木 カイ', toneLabel: '関西弁', behavior: 'patrol', genderPreset: 'male', hairStyle: 'spiky', accessory: 'armband', speedMul: 1.04 },
-  { name: '山口 ノア', toneLabel: '優等生', behavior: 'task_rush', genderPreset: 'neutral', hairStyle: 'fluffy', accessory: 'glasses', speedMul: 1.0 },
+  { name: '佐々木 カイ', toneLabel: '関西弁', behavior: 'patrol', genderPreset: 'male', hairStyle: 'all_back', accessory: 'armband', speedMul: 1.04 },
+  { name: '山口 ノア', toneLabel: '優等生', behavior: 'task_rush', genderPreset: 'neutral', hairStyle: 'parted', accessory: 'glasses', speedMul: 1.0 },
   { name: '松本 イロハ', toneLabel: '元気', behavior: 'buddy', genderPreset: 'female', hairStyle: 'ponytail', accessory: 'hairpin', speedMul: 1.03 },
-  { name: '井上 タクミ', toneLabel: 'クール', behavior: 'solo', genderPreset: 'male', hairStyle: 'parted', accessory: 'none', speedMul: 1.01 },
+  { name: '井上 タクミ', toneLabel: 'クール', behavior: 'solo', genderPreset: 'male', hairStyle: 'swept', accessory: 'none', speedMul: 1.01 },
   { name: '木村 スズ', toneLabel: 'おっとり', behavior: 'patrol', genderPreset: 'female', hairStyle: 'bun', accessory: 'none', speedMul: 0.95 },
   { name: '林 ハヤト', toneLabel: '優等生', behavior: 'task_rush', genderPreset: 'male', hairStyle: 'short', accessory: 'armband', speedMul: 1.02 },
   { name: '斎藤 ミオリ', toneLabel: '文系', behavior: 'buddy', genderPreset: 'female', hairStyle: 'wavy', accessory: 'glasses', speedMul: 0.97 },

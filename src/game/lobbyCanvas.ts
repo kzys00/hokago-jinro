@@ -7,6 +7,31 @@ import {
   validateRules,
 } from './rules';
 import { CachedPatterns, buildCachedPatterns } from './textures';
+import { drawStudentCharacter } from './characterRenderer';
+import {
+  BOARD_H,
+  BOARD_W,
+  BOARD_X,
+  BOARD_Y,
+  DeskSpec,
+  FLOOR_BOTTOM,
+  FLOOR_TOP,
+  KinematicState,
+  LOBBY_COLLIDERS,
+  LOBBY_DESKS,
+  LOBBY_ROOM_BOUNDS,
+  MovementVector,
+  WALL_CAP,
+  WALL_FRONT_H,
+  WALL_LEFT,
+  WALL_RIGHT,
+  WALL_TOP,
+  WORLD_H,
+  WORLD_W,
+  stepMovement,
+} from './movement';
+
+export { LOBBY_ROOM_BOUNDS };
 
 export interface LobbyCanvasSnapshot {
   rules: LobbyRules;
@@ -14,6 +39,18 @@ export interface LobbyCanvasSnapshot {
   localPlayerId: string;
   editingBoard: boolean;
   countdown: number | null;
+  pausedInput?: boolean;
+}
+
+export interface LobbyCanvasCallbacks {
+  getMoveInput?: () => MovementVector;
+  onLocalMove?: (state: {
+    x: number;
+    y: number;
+    facing: number;
+    moving: boolean;
+    editingBoard: boolean;
+  }) => void;
 }
 
 interface DustMote {
@@ -26,64 +63,39 @@ interface DustMote {
   phase: number;
 }
 
-interface DeskProp {
+interface StepPuff {
   x: number;
   y: number;
-  w: number;
-  h: number;
-  hasBook?: boolean;
-  bookColor?: string;
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  r: number;
 }
 
-const WORLD_W = 1480;
-const WORLD_H = 920;
-const WALL_LEFT = 110;
-const WALL_RIGHT = 1370;
-const WALL_TOP = 88;
-const WALL_FRONT_H = 198; // 2.5D front face of north wall
-const FLOOR_TOP = WALL_TOP + WALL_FRONT_H;
-const FLOOR_BOTTOM = 845;
-const WALL_CAP = 26;
-
-// Chalkboard coordinates on north wall
-const BOARD_X = 435;
-const BOARD_Y = WALL_TOP + 42;
-const BOARD_W = 610;
-const BOARD_H = 136;
-
-// Spacious perimeter desks so up to 20 students gather comfortably in the center
-const DESKS: DeskProp[] = [
-  { x: 175, y: 405, w: 96, h: 48, hasBook: true, bookColor: '#5B82A6' },
-  { x: 175, y: 525, w: 96, h: 48 },
-  { x: 175, y: 645, w: 96, h: 48, hasBook: true, bookColor: '#D4655A' },
-  { x: 1205, y: 405, w: 96, h: 48 },
-  { x: 1205, y: 525, w: 96, h: 48, hasBook: true, bookColor: '#6BA38D' },
-  { x: 1205, y: 645, w: 96, h: 48 },
-  { x: 255, y: 745, w: 96, h: 48 },
-  { x: 425, y: 745, w: 96, h: 48, hasBook: true, bookColor: '#E5B94E' },
-  { x: 960, y: 745, w: 96, h: 48 },
-  { x: 1130, y: 745, w: 96, h: 48 },
-];
-
-export const LOBBY_ROOM_BOUNDS = {
-  minX: WALL_LEFT + 44,
-  maxX: WALL_RIGHT - 44,
-  minY: FLOOR_TOP + 54,
-  maxY: FLOOR_BOTTOM - 36,
-};
+interface SmoothPeer {
+  x: number;
+  y: number;
+  facing: number;
+  moving: boolean;
+  walkPhase: number;
+}
 
 /**
- * Isolated 2.5D Canvas 2D classroom lobby renderer.
+ * Isolated 2.5D Canvas 2D classroom lobby renderer & local movement loop.
  * - Full devicePixelRatio scaling
- * - Offscreen-cached procedural textures
- * - Smooth exponential camera pan/zoom onto the chalkboard when editing rules
+ * - Offscreen-cached static architecture & sunset light shafts (60fps even on low-end/mobile)
+ * - Smooth exponential camera tracking + chalkboard zoom when editing rules
  * - Live chalk summary on the 2.5D blackboard synced with LobbyRules
- * - Sunset light shafts, floating dust particles, and Y-sorted desks/avatars
+ * - High-detail shared student renderer (drawStudentCharacter) with walk swing, blinking & hair sway
+ * - Zero React re-renders per frame: local physics run cleanly inside this controller
  */
 export class LobbyClassroomRenderer {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private patterns: CachedPatterns;
+  private staticWorldCanvas: HTMLCanvasElement;
+  private sunsetLayerCanvas: HTMLCanvasElement;
   private rafId: number | null = null;
   private lastTs = 0;
   private elapsed = 0;
@@ -91,33 +103,57 @@ export class LobbyClassroomRenderer {
   private height = 900;
   private dpr = 1;
   private camX = WORLD_W / 2;
-  private camY = WORLD_H / 2 + 28;
+  private camY = WORLD_H / 2 + 12;
   private camZoom = 1;
   private dust: DustMote[] = [];
+  private puffs: StepPuff[] = [];
+  private stepAccum = 0;
   private snap: LobbyCanvasSnapshot;
+  private callbacks: LobbyCanvasCallbacks;
   private resizeObs: ResizeObserver;
   private onVisibilityChange: () => void;
-  private staticWorldCanvas: HTMLCanvasElement;
-  private sunsetLayerCanvas: HTMLCanvasElement;
 
-  constructor(canvas: HTMLCanvasElement, initial: LobbyCanvasSnapshot) {
+  private localKin: KinematicState;
+  private remoteSmooth = new Map<string, SmoothPeer>();
+  private lastNotifyMs = 0;
+  private localInitialized = false;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    initial: LobbyCanvasSnapshot,
+    callbacks: LobbyCanvasCallbacks = {}
+  ) {
     this.canvas = canvas;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D context unavailable');
     this.ctx = ctx;
     this.snap = initial;
+    this.callbacks = callbacks;
     this.patterns = buildCachedPatterns(ctx);
     this.staticWorldCanvas = this.bakeStaticWorld();
     this.sunsetLayerCanvas = this.bakeSunsetLayer();
 
-    for (let i = 0; i < 42; i++) {
+    const localPlayer = initial.players.find((p) => p.id === initial.localPlayerId);
+    this.localKin = {
+      x: localPlayer?.x ?? WORLD_W / 2,
+      y: localPlayer?.y ?? 548,
+      vx: 0,
+      vy: 0,
+      facing: localPlayer?.facing ?? 1,
+      moving: false,
+      speedRatio: 0,
+      walkPhase: 0,
+    };
+    this.localInitialized = Boolean(localPlayer);
+
+    for (let i = 0; i < 38; i++) {
       this.dust.push({
         x: WALL_LEFT + Math.random() * (WALL_RIGHT - WALL_LEFT),
         y: WALL_TOP + Math.random() * (FLOOR_BOTTOM - WALL_TOP),
         vx: 8 + Math.random() * 14,
         vy: -3 + Math.random() * 7,
-        r: 1.2 + Math.random() * 2.2,
-        a: 0.2 + Math.random() * 0.42,
+        r: 1.2 + Math.random() * 2.1,
+        a: 0.18 + Math.random() * 0.36,
         phase: Math.random() * Math.PI * 2,
       });
     }
@@ -138,7 +174,35 @@ export class LobbyClassroomRenderer {
   }
 
   public updateSnapshot(next: LobbyCanvasSnapshot) {
+    const prevEditing = this.snap.editingBoard;
     this.snap = next;
+
+    const lp = next.players.find((p) => p.id === next.localPlayerId);
+    if (lp && !this.localInitialized) {
+      this.localKin.x = lp.x;
+      this.localKin.y = lp.y;
+      this.localKin.facing = lp.facing;
+      this.localInitialized = true;
+    }
+
+    // Step host right up to the front of the chalkboard when opening rules editor
+    if (!prevEditing && next.editingBoard && lp?.isHost) {
+      this.localKin.x = WORLD_W / 2;
+      this.localKin.y = LOBBY_ROOM_BOUNDS.minY + 12;
+      this.localKin.vx = 0;
+      this.localKin.vy = 0;
+      this.localKin.facing = 1;
+      this.localKin.moving = false;
+      this.localKin.speedRatio = 0;
+    }
+  }
+
+  public getLocalPosition(): { x: number; y: number; facing: number } {
+    return {
+      x: this.localKin.x,
+      y: this.localKin.y,
+      facing: this.localKin.facing,
+    };
   }
 
   private handleResize() {
@@ -153,6 +217,9 @@ export class LobbyClassroomRenderer {
     this.canvas.height = Math.max(1, Math.round(h * dpr));
     this.canvas.style.width = `${w}px`;
     this.canvas.style.height = `${h}px`;
+    if (this.staticWorldCanvas) {
+      this.render();
+    }
   }
 
   private loop = (ts: number) => {
@@ -161,18 +228,126 @@ export class LobbyClassroomRenderer {
     const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
     this.elapsed += dt;
 
+    this.updateLocalPhysics(dt, ts);
+    this.updateRemoteSmoothing(dt);
     this.updateCamera(dt);
-    this.updateDust(dt);
+    this.updateDustAndPuffs(dt);
     this.render();
 
     this.rafId = window.requestAnimationFrame(this.loop);
   };
 
+  private updateLocalPhysics(dt: number, ts: number) {
+    const lp = this.snap.players.find((p) => p.id === this.snap.localPlayerId);
+    if (!lp) return;
+
+    const locked = Boolean(
+      this.snap.editingBoard || this.snap.pausedInput || this.snap.countdown !== null
+    );
+    const input = locked ? { x: 0, y: 0 } : this.callbacks.getMoveInput?.() ?? { x: 0, y: 0 };
+
+    const prevMoving = this.localKin.moving;
+    this.localKin = stepMovement(
+      this.localKin,
+      input,
+      dt,
+      LOBBY_ROOM_BOUNDS,
+      LOBBY_COLLIDERS
+    );
+
+    // Subtle chalk-dust footstep puffs when walking
+    if (this.localKin.moving) {
+      this.stepAccum += dt * (4.8 + this.localKin.speedRatio * 3.8);
+      if (this.stepAccum >= 1) {
+        this.stepAccum -= 1;
+        this.puffs.push({
+          x: this.localKin.x + (Math.random() - 0.5) * 10,
+          y: this.localKin.y + 1,
+          vx: -this.localKin.vx * 0.14 + (Math.random() - 0.5) * 18,
+          vy: -12 - Math.random() * 10,
+          life: 0,
+          maxLife: 0.36 + Math.random() * 0.14,
+          r: 3 + Math.random() * 2.5,
+        });
+      }
+    } else {
+      this.stepAccum = 0.65;
+    }
+
+    // Notify PeerJS / host throttled move callback (~14Hz max or immediately when stopping)
+    if (
+      this.callbacks.onLocalMove &&
+      (this.localKin.moving || prevMoving) &&
+      (ts - this.lastNotifyMs >= 72 || !this.localKin.moving)
+    ) {
+      this.lastNotifyMs = ts;
+      this.callbacks.onLocalMove({
+        x: this.localKin.x,
+        y: this.localKin.y,
+        facing: this.localKin.facing,
+        moving: this.localKin.moving,
+        editingBoard: this.snap.editingBoard,
+      });
+    }
+  }
+
+  private updateRemoteSmoothing(dt: number) {
+    const activeIds = new Set<string>();
+    const alpha = 1 - Math.exp(-12 * dt);
+
+    for (const p of this.snap.players) {
+      if (p.id === this.snap.localPlayerId) continue;
+      activeIds.add(p.id);
+      let s = this.remoteSmooth.get(p.id);
+      if (!s) {
+        s = { x: p.x, y: p.y, facing: p.facing, moving: p.moving, walkPhase: Math.random() * 6 };
+        this.remoteSmooth.set(p.id, s);
+      } else {
+        const dx = p.x - s.x;
+        const dy = p.y - s.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 260) {
+          s.x = p.x;
+          s.y = p.y;
+        } else {
+          s.x += dx * alpha;
+          s.y += dy * alpha;
+        }
+        s.moving = p.moving || dist > 2.2;
+        if (s.moving) {
+          s.walkPhase += dt * 9.6;
+        }
+        // Gentle AI teammate glance toward local player when nearby & idle
+        if (p.isBot && !s.moving) {
+          const toLocalX = this.localKin.x - s.x;
+          const toLocalY = this.localKin.y - s.y;
+          if (Math.hypot(toLocalX, toLocalY) < 260) {
+            s.facing = toLocalX < 0 ? -1 : 1;
+          } else {
+            s.facing = p.facing;
+          }
+        } else {
+          s.facing = p.facing;
+        }
+      }
+    }
+
+    for (const id of this.remoteSmooth.keys()) {
+      if (!activeIds.has(id)) this.remoteSmooth.delete(id);
+    }
+  }
+
   private updateCamera(dt: number) {
-    const baseFit = Math.max(this.width / WORLD_W, this.height / WORLD_H) * 0.96;
-    let targetX = WORLD_W / 2;
-    let targetY = WORLD_H / 2 + 12;
-    let targetZoom = Math.max(0.62, Math.min(1.18, baseFit));
+    const isNarrow = this.width < 720;
+    const baseFit = Math.max(this.width / WORLD_W, this.height / WORLD_H) * (isNarrow ? 1.05 : 0.96);
+
+    // Gentle player-follow bias so walking around feels dynamic while framing the classroom warmly
+    const offsetX = (this.localKin.x - WORLD_W / 2) * (isNarrow ? 0.52 : 0.22);
+    const offsetY = (this.localKin.y - 548) * (isNarrow ? 0.42 : 0.16);
+
+    let targetX = WORLD_W / 2 + offsetX;
+    let targetY = WORLD_H / 2 + 12 + offsetY;
+    let targetZoom = Math.max(isNarrow ? 0.72 : 0.64, Math.min(1.22, baseFit));
 
     if (this.snap.editingBoard) {
       targetX = BOARD_X + BOARD_W / 2;
@@ -186,13 +361,24 @@ export class LobbyClassroomRenderer {
     this.camZoom += (targetZoom - this.camZoom) * alpha;
   }
 
-  private updateDust(dt: number) {
+  private updateDustAndPuffs(dt: number) {
     for (const m of this.dust) {
       m.x += m.vx * dt;
       m.y += (m.vy + Math.sin(this.elapsed * 1.1 + m.phase) * 4) * dt;
       if (m.x > WALL_RIGHT + 20) m.x = WALL_LEFT - 10;
       if (m.y < WALL_TOP) m.y = FLOOR_BOTTOM - 20;
       if (m.y > FLOOR_BOTTOM) m.y = WALL_TOP + 20;
+    }
+
+    for (let i = this.puffs.length - 1; i >= 0; i--) {
+      const p = this.puffs[i];
+      p.life += dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.r += dt * 7;
+      if (p.life >= p.maxLife) {
+        this.puffs.splice(i, 1);
+      }
     }
   }
 
@@ -237,7 +423,6 @@ export class LobbyClassroomRenderer {
     const ctx = this.ctx;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
-    // Outer midnight backdrop beyond school walls
     ctx.fillStyle = PALETTE.shadowMidnight;
     ctx.fillRect(0, 0, this.width, this.height);
 
@@ -248,6 +433,7 @@ export class LobbyClassroomRenderer {
 
     ctx.drawImage(this.staticWorldCanvas, 0, 0);
     this.drawChalkboardText(ctx);
+    this.drawFootstepPuffs(ctx);
     this.drawYSortedWorld(ctx);
     ctx.drawImage(this.sunsetLayerCanvas, 0, 0);
     this.drawDustMotes(ctx);
@@ -256,19 +442,16 @@ export class LobbyClassroomRenderer {
   }
 
   private drawFloor(ctx: CanvasRenderingContext2D) {
-    // Wood flooring with cached procedural plank pattern
     ctx.save();
     ctx.fillStyle = this.patterns.woodFloor ?? PALETTE.floorBase;
     ctx.fillRect(WALL_LEFT, FLOOR_TOP, WALL_RIGHT - WALL_LEFT, FLOOR_BOTTOM - FLOOR_TOP);
 
-    // Soft ambient occlusion strip along north wall baseboard
     const ao = ctx.createLinearGradient(0, FLOOR_TOP, 0, FLOOR_TOP + 34);
     ao.addColorStop(0, 'rgba(42, 30, 20, 0.28)');
     ao.addColorStop(1, 'rgba(42, 30, 20, 0)');
     ctx.fillStyle = ao;
     ctx.fillRect(WALL_LEFT, FLOOR_TOP, WALL_RIGHT - WALL_LEFT, 34);
 
-    // Subtle warm sunset window glow pools across floor
     const poolGrad = ctx.createLinearGradient(WALL_LEFT, FLOOR_TOP, WALL_LEFT + 720, FLOOR_BOTTOM);
     poolGrad.addColorStop(0, 'rgba(255, 206, 154, 0.22)');
     poolGrad.addColorStop(0.55, 'rgba(242, 166, 121, 0.08)');
@@ -276,7 +459,6 @@ export class LobbyClassroomRenderer {
     ctx.fillStyle = poolGrad;
     ctx.fillRect(WALL_LEFT, FLOOR_TOP, WALL_RIGHT - WALL_LEFT, FLOOR_BOTTOM - FLOOR_TOP);
 
-    // Floor center subtle chalk emblem circle where students gather
     ctx.strokeStyle = 'rgba(241, 239, 234, 0.16)';
     ctx.lineWidth = 2;
     ctx.setLineDash([8, 8]);
@@ -288,26 +470,22 @@ export class LobbyClassroomRenderer {
   }
 
   private drawBackWall(ctx: CanvasRenderingContext2D) {
-    // Upper plaster face
     ctx.fillStyle = this.patterns.plaster ?? PALETTE.wallUpper;
     ctx.fillRect(WALL_LEFT, WALL_TOP, WALL_RIGHT - WALL_LEFT, WALL_FRONT_H - 68);
 
-    // Wainscot lower wood/cream trim
     ctx.fillStyle = this.patterns.wainscot ?? PALETTE.wallLower;
     ctx.fillRect(WALL_LEFT, WALL_TOP + WALL_FRONT_H - 68, WALL_RIGHT - WALL_LEFT, 68);
 
-    // Chair rail & baseboard
     ctx.fillStyle = PALETTE.woodDark;
     ctx.fillRect(WALL_LEFT, WALL_TOP + WALL_FRONT_H - 72, WALL_RIGHT - WALL_LEFT, 6);
     ctx.fillRect(WALL_LEFT, FLOOR_TOP - 10, WALL_RIGHT - WALL_LEFT, 10);
 
-    // Thick 2.5D top cap on north wall
     ctx.fillStyle = '#534A42';
     ctx.fillRect(WALL_LEFT - WALL_CAP, WALL_TOP - WALL_CAP, WALL_RIGHT - WALL_LEFT + WALL_CAP * 2, WALL_CAP);
     ctx.fillStyle = '#6D6258';
     ctx.fillRect(WALL_LEFT - WALL_CAP, WALL_TOP - 4, WALL_RIGHT - WALL_LEFT + WALL_CAP * 2, 4);
 
-    // Framed school clock above chalkboard
+    // School clock (16:45 after-school)
     const cx = WORLD_W / 2;
     const cy = WALL_TOP + 22;
     ctx.fillStyle = PALETTE.woodDark;
@@ -318,7 +496,6 @@ export class LobbyClassroomRenderer {
     ctx.beginPath();
     ctx.arc(cx, cy, 16, 0, Math.PI * 2);
     ctx.fill();
-    // Hour marks
     ctx.fillStyle = '#3B424D';
     for (let i = 0; i < 12; i++) {
       const a = (i / 12) * Math.PI * 2;
@@ -326,7 +503,6 @@ export class LobbyClassroomRenderer {
       ctx.arc(cx + Math.cos(a) * 12.5, cy + Math.sin(a) * 12.5, i % 3 === 0 ? 1.5 : 0.9, 0, Math.PI * 2);
       ctx.fill();
     }
-    // Clock hands (16:45 after-school vibe!)
     ctx.strokeStyle = '#2B313B';
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -339,10 +515,10 @@ export class LobbyClassroomRenderer {
     ctx.lineTo(cx + Math.cos(Math.PI + 0.12) * 11.5, cy + Math.sin(Math.PI + 0.12) * 11.5);
     ctx.stroke();
 
-    // Framed calligraphy motto "自主自律" on left side of chalkboard
+    // Framed calligraphy motto "自主自律"
     this.drawFramedSign(ctx, 210, WALL_TOP + 46, 132, 48, '自主自律');
 
-    // Hanging speaker & notice bulletin sheet on right of chalkboard
+    // Bulletin notice sheet
     ctx.fillStyle = '#D8D1C4';
     ctx.fillRect(1088, WALL_TOP + 42, 62, 44);
     ctx.strokeStyle = PALETTE.woodDark;
@@ -357,7 +533,7 @@ export class LobbyClassroomRenderer {
       ctx.stroke();
     }
 
-    // Small class sign near hallway door
+    // Class sign "2年B組"
     ctx.fillStyle = PALETTE.paperCream;
     ctx.fillRect(1224, WALL_TOP + 34, 68, 28);
     ctx.strokeStyle = PALETTE.woodDark;
@@ -369,12 +545,11 @@ export class LobbyClassroomRenderer {
     ctx.textBaseline = 'middle';
     ctx.fillText('2年B組', 1258, WALL_TOP + 48);
 
-    // Sliding wood door on right wall edge (back wall entrance)
+    // Sliding wood hallway door
     ctx.fillStyle = PALETTE.woodDark;
     ctx.fillRect(1198, FLOOR_TOP - 122, 118, 122);
     ctx.fillStyle = '#B8946F';
     ctx.fillRect(1204, FLOOR_TOP - 116, 106, 112);
-    // Frosted door glass panes
     ctx.fillStyle = 'rgba(246, 224, 198, 0.72)';
     ctx.fillRect(1214, FLOOR_TOP - 104, 38, 62);
     ctx.fillRect(1262, FLOOR_TOP - 104, 38, 62);
@@ -402,13 +577,11 @@ export class LobbyClassroomRenderer {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(text, x + w / 2, y + h / 2 + 1);
-    // Tiny red hanko seal
     ctx.fillStyle = PALETTE.terra;
     ctx.fillRect(x + w - 18, y + h - 18, 7, 7);
   }
 
   private drawSideWallsAndProps(ctx: CanvasRenderingContext2D) {
-    // Left wall thick cap with sunset windows glowing warmly
     ctx.fillStyle = '#534A42';
     ctx.fillRect(WALL_LEFT - WALL_CAP, WALL_TOP, WALL_CAP, FLOOR_BOTTOM - WALL_TOP + WALL_CAP);
     for (let i = 0; i < 3; i++) {
@@ -417,16 +590,13 @@ export class LobbyClassroomRenderer {
       ctx.fillRect(WALL_LEFT - 14, wy, 14, 118);
       ctx.fillStyle = 'rgba(255, 245, 224, 0.9)';
       ctx.fillRect(WALL_LEFT - 8, wy + 2, 4, 114);
-      // Window sill
       ctx.fillStyle = PALETTE.woodDark;
       ctx.fillRect(WALL_LEFT - 2, wy - 4, 8, 126);
     }
 
-    // Right wall thick cap
     ctx.fillStyle = '#534A42';
     ctx.fillRect(WALL_RIGHT, WALL_TOP, WALL_CAP, FLOOR_BOTTOM - WALL_TOP + WALL_CAP);
 
-    // Bottom wall thick cap (cuts cleanly as foreground frame)
     ctx.fillStyle = '#4B433B';
     ctx.fillRect(WALL_LEFT - WALL_CAP, FLOOR_BOTTOM, WALL_RIGHT - WALL_LEFT + WALL_CAP * 2, WALL_CAP);
 
@@ -447,17 +617,14 @@ export class LobbyClassroomRenderer {
   }
 
   private drawChalkboardFrame(ctx: CanvasRenderingContext2D) {
-    // Wooden outer frame
     ctx.fillStyle = PALETTE.woodDark;
     ctx.fillRect(BOARD_X - 12, BOARD_Y - 12, BOARD_W + 24, BOARD_H + 24);
     ctx.fillStyle = PALETTE.woodMain;
     ctx.fillRect(BOARD_X - 8, BOARD_Y - 8, BOARD_W + 16, BOARD_H + 16);
 
-    // Slate green textured surface
     ctx.fillStyle = this.patterns.chalkboard ?? PALETTE.chalkboard;
     ctx.fillRect(BOARD_X, BOARD_Y, BOARD_W, BOARD_H);
 
-    // Chalk ledge + tiny chalk sticks & eraser
     ctx.fillStyle = PALETTE.woodDark;
     ctx.fillRect(BOARD_X - 14, BOARD_Y + BOARD_H + 8, BOARD_W + 28, 12);
     ctx.fillStyle = '#F1EFEA';
@@ -471,7 +638,6 @@ export class LobbyClassroomRenderer {
   }
 
   private drawChalkboardText(ctx: CanvasRenderingContext2D) {
-    // Live synced rule summary in chalk!
     const { rules, countdown } = this.snap;
     const v = validateRules(rules);
 
@@ -482,7 +648,6 @@ export class LobbyClassroomRenderer {
     ctx.font = 'bold 17px sans-serif';
     ctx.fillText('放課後ホームルーム · 文化祭ルール', BOARD_X + 22, BOARD_Y + 14);
 
-    // Subtle chalk divider line
     ctx.strokeStyle = 'rgba(241, 239, 234, 0.28)';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
@@ -509,20 +674,17 @@ export class LobbyClassroomRenderer {
       }
     };
 
-    // Row 1
     drawChalkItem('人数', `${rules.maxPlayers}名`, BOARD_X + 22, BOARD_Y + 50, true);
     drawChalkItem('イタズラ屋', `${rules.pranksterCount}`, BOARD_X + 125, BOARD_Y + 50, true);
     drawChalkItem('新聞部', `${rules.newspaperCount}`, BOARD_X + 245, BOARD_Y + 50, rules.newspaperCount > 0);
     drawChalkItem('占い師', `${rules.seerCount}`, BOARD_X + 345, BOARD_Y + 50, rules.seerCount > 0);
     drawChalkItem('生徒', `${Math.max(0, v.studentCount)}`, BOARD_X + 448, BOARD_Y + 50, false);
 
-    // Row 2
     drawChalkItem('タスク', `${rules.taskCount}個`, BOARD_X + 22, BOARD_Y + 78, true);
     drawChalkItem('反省文CD', `${rules.killCooldownSec}秒`, BOARD_X + 130, BOARD_Y + 78, true);
     drawChalkItem('射程', killRangeLabel(rules.killRange), BOARD_X + 265, BOARD_Y + 78, false);
     drawChalkItem('視界', `${rules.studentVision.toFixed(2)}/${rules.pranksterVision.toFixed(2)}`, BOARD_X + 348, BOARD_Y + 78, false);
 
-    // Row 3
     drawChalkItem('議論/投票', `${rules.discussionSec}/${rules.votingSec}s`, BOARD_X + 22, BOARD_Y + 106, false);
     drawChalkItem('役職公開', rules.confirmEjects ? 'ON' : 'OFF', BOARD_X + 172, BOARD_Y + 106, rules.confirmEjects);
     drawChalkItem('匿名投票', rules.anonymousVotes ? 'ON' : 'OFF', BOARD_X + 282, BOARD_Y + 106, rules.anonymousVotes);
@@ -537,31 +699,66 @@ export class LobbyClassroomRenderer {
     }
   }
 
+  private drawFootstepPuffs(ctx: CanvasRenderingContext2D) {
+    for (const p of this.puffs) {
+      const a = Math.max(0, 1 - p.life / p.maxLife) * 0.32;
+      ctx.fillStyle = `rgba(241, 232, 214, ${a})`;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
   private drawYSortedWorld(ctx: CanvasRenderingContext2D) {
     type Item = { y: number; draw: () => void };
     const items: Item[] = [];
 
-    // Teacher podium centered in front of blackboard
     items.push({
       y: FLOOR_TOP + 62,
       draw: () => this.drawPodium(ctx, WORLD_W / 2, FLOOR_TOP + 40),
     });
 
-    // Perimeter classroom desks
-    for (const d of DESKS) {
+    for (const d of LOBBY_DESKS) {
       items.push({
         y: d.y + d.h,
         draw: () => this.drawDesk(ctx, d),
       });
     }
 
-    // Players (2.5D stylized students)
     const now = Date.now();
     for (let i = 0; i < this.snap.players.length; i++) {
       const p = this.snap.players[i];
+      const isLocal = p.id === this.snap.localPlayerId;
+      const smooth = isLocal ? null : this.remoteSmooth.get(p.id);
+
+      const drawX = isLocal ? this.localKin.x : smooth?.x ?? p.x;
+      const drawY = isLocal ? this.localKin.y : smooth?.y ?? p.y;
+      const facing = isLocal ? this.localKin.facing : smooth?.facing ?? p.facing;
+      const moving = isLocal ? this.localKin.moving : smooth?.moving ?? p.moving;
+      const speedRatio = isLocal ? this.localKin.speedRatio : moving ? 0.85 : 0;
+      const walkPhase = isLocal ? this.localKin.walkPhase : smooth?.walkPhase;
+
       items.push({
-        y: p.y,
-        draw: () => this.drawAvatar(ctx, p, p.id === this.snap.localPlayerId, i, now),
+        y: drawY,
+        draw: () =>
+          drawStudentCharacter(ctx, drawX, drawY, {
+            appearance: p.appearance,
+            facing,
+            moving,
+            speedRatio,
+            walkPhase,
+            elapsed: this.elapsed,
+            blinkSeed: i * 1.37,
+            editingBoard: p.editingBoard,
+            isLocal,
+            scale: 1,
+            showRing: true,
+            showShadow: true,
+            nameLabel: p.name,
+            isHost: p.isHost,
+            bubbleText: p.bubbleText,
+            bubbleActive: Boolean(p.bubbleText && p.bubbleUntil && p.bubbleUntil > now),
+          }),
       });
     }
 
@@ -572,42 +769,34 @@ export class LobbyClassroomRenderer {
   private drawPodium(ctx: CanvasRenderingContext2D, cx: number, cy: number) {
     const w = 128;
     const h = 44;
-    // Shadow
     ctx.fillStyle = 'rgba(42, 30, 20, 0.24)';
     ctx.beginPath();
     ctx.ellipse(cx, cy + 28, w * 0.56, 12, 0, 0, Math.PI * 2);
     ctx.fill();
-    // Front face
     ctx.fillStyle = PALETTE.woodDark;
     ctx.fillRect(cx - w / 2, cy - 6, w, 34);
-    // Top cap
     ctx.fillStyle = PALETTE.woodLight;
     ctx.fillRect(cx - w / 2 - 4, cy - h / 2, w + 8, 22);
     ctx.strokeStyle = '#604731';
     ctx.lineWidth = 2;
     ctx.strokeRect(cx - w / 2 - 4, cy - h / 2, w + 8, 22);
-    // Attendance book
     ctx.fillStyle = PALETTE.sage;
     ctx.fillRect(cx - 20, cy - 16, 30, 14);
   }
 
-  private drawDesk(ctx: CanvasRenderingContext2D, d: DeskProp) {
-    // Ground shadow
+  private drawDesk(ctx: CanvasRenderingContext2D, d: DeskSpec) {
     ctx.fillStyle = 'rgba(42, 30, 20, 0.2)';
     ctx.beginPath();
     ctx.roundRect(d.x + 6, d.y + 18, d.w - 4, d.h - 10, 6);
     ctx.fill();
 
-    // Steel legs
     ctx.fillStyle = '#4B5563';
     ctx.fillRect(d.x + 10, d.y + d.h - 22, 5, 22);
     ctx.fillRect(d.x + d.w - 15, d.y + d.h - 22, 5, 22);
 
-    // Cubby shelf front
     ctx.fillStyle = '#6C737E';
     ctx.fillRect(d.x + 8, d.y + 10, d.w - 16, 12);
 
-    // Wooden desk top
     ctx.fillStyle = PALETTE.woodLight;
     ctx.beginPath();
     ctx.roundRect(d.x, d.y - 6, d.w, 26, 4);
@@ -624,236 +813,7 @@ export class LobbyClassroomRenderer {
     }
   }
 
-  /** Friendly 2.3-head stylized lobby avatar (upgraded further in Phase 2 mirror editor). */
-  private drawAvatar(
-    ctx: CanvasRenderingContext2D,
-    p: PlayerState,
-    isLocal: boolean,
-    idx: number,
-    now: number
-  ) {
-    const a = p.appearance;
-    const bob = p.moving
-      ? Math.abs(Math.sin(this.elapsed * 10 + idx)) * 3.5
-      : Math.sin(this.elapsed * 2.2 + idx * 1.1) * 1.3;
-    const blink = Math.sin(this.elapsed * 1.35 + idx * 2.9) > 0.965;
-    const x = p.x;
-    const y = p.y;
-
-    ctx.save();
-    ctx.translate(x, y);
-
-    // Personal color ring
-    ctx.strokeStyle = a.color;
-    ctx.globalAlpha = isLocal ? 0.92 : 0.62;
-    ctx.lineWidth = isLocal ? 3.5 : 2.5;
-    ctx.beginPath();
-    ctx.ellipse(0, 0, 22, 9.5, 0, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-
-    // Soft contact shadow
-    ctx.fillStyle = 'rgba(26, 20, 14, 0.28)';
-    ctx.beginPath();
-    ctx.ellipse(0, 1, 18, 7.5, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.translate(0, -bob);
-
-    // Loafers & socks
-    ctx.fillStyle = '#3F2D24';
-    ctx.beginPath();
-    ctx.roundRect(-10, -7, 8, 7, 3);
-    ctx.roundRect(2, -7, 8, 7, 3);
-    ctx.fill();
-
-    // Socks
-    ctx.fillStyle = '#F1EFEA';
-    ctx.fillRect(-9, -15, 6, 9);
-    ctx.fillRect(3, -15, 6, 9);
-
-    // Skirt or slacks
-    ctx.fillStyle = '#334054';
-    ctx.strokeStyle = '#232833';
-    ctx.lineWidth = 1.6;
-    if (a.bottomStyle === 'skirt') {
-      ctx.beginPath();
-      ctx.moveTo(-13, -24);
-      ctx.lineTo(13, -24);
-      ctx.lineTo(16, -11);
-      ctx.lineTo(-16, -11);
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-    } else {
-      ctx.fillRect(-10, -24, 8, 12);
-      ctx.fillRect(2, -24, 8, 12);
-      ctx.strokeRect(-10, -24, 8, 12);
-      ctx.strokeRect(2, -24, 8, 12);
-    }
-
-    // Torso (blazer / sweater / shirt)
-    ctx.fillStyle = a.blazerOn ? '#2D3A4F' : a.layerStyle !== 'none' ? a.layerColor : '#F1EFEA';
-    ctx.beginPath();
-    ctx.roundRect(-14, -46, 28, 25, 9);
-    ctx.fill();
-    ctx.stroke();
-
-    // Collar V + tie/ribbon
-    ctx.fillStyle = '#F7F4ED';
-    ctx.beginPath();
-    ctx.moveTo(-6, -45);
-    ctx.lineTo(6, -45);
-    ctx.lineTo(0, -34);
-    ctx.closePath();
-    ctx.fill();
-
-    if (a.neckStyle === 'ribbon') {
-      ctx.fillStyle = a.neckColor;
-      ctx.beginPath();
-      ctx.arc(0, -39, 3.6, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.beginPath();
-      ctx.moveTo(-7, -42);
-      ctx.lineTo(0, -39);
-      ctx.lineTo(-7, -36);
-      ctx.moveTo(7, -42);
-      ctx.lineTo(0, -39);
-      ctx.lineTo(7, -36);
-      ctx.fill();
-    } else if (a.neckStyle === 'tie') {
-      ctx.fillStyle = a.neckColor;
-      ctx.beginPath();
-      ctx.moveTo(-2.5, -41);
-      ctx.lineTo(2.5, -41);
-      ctx.lineTo(3.5, -28);
-      ctx.lineTo(0, -24);
-      ctx.lineTo(-3.5, -28);
-      ctx.closePath();
-      ctx.fill();
-    }
-
-    // Arms (host holds yellow chalk up while editing the blackboard!)
-    ctx.fillStyle = a.blazerOn ? '#2D3A4F' : '#F1EFEA';
-    if (p.editingBoard) {
-      ctx.beginPath();
-      ctx.roundRect(-19, -43, 6, 18, 3);
-      ctx.roundRect(12, -59, 6, 19, 3);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = PALETTE.chalkYellow;
-      ctx.fillRect(14, -64, 5, 4);
-    } else {
-      ctx.beginPath();
-      ctx.roundRect(-19, -43, 6, 18, 3);
-      ctx.roundRect(13, -43, 6, 18, 3);
-      ctx.fill();
-      ctx.stroke();
-    }
-
-    // Head base
-    ctx.fillStyle = a.skinTone;
-    ctx.beginPath();
-    ctx.arc(0, -61, 18.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    // Soft blush cheeks
-    ctx.fillStyle = 'rgba(218, 128, 122, 0.34)';
-    ctx.beginPath();
-    ctx.ellipse(-9.5, -56, 3.8, 2.1, 0, 0, Math.PI * 2);
-    ctx.ellipse(9.5, -56, 3.8, 2.1, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Eyes (soft blink!)
-    if (blink) {
-      ctx.strokeStyle = '#2B2B34';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(-9, -59.5);
-      ctx.lineTo(-4, -59.5);
-      ctx.moveTo(4, -59.5);
-      ctx.lineTo(9, -59.5);
-      ctx.stroke();
-    } else {
-      ctx.fillStyle = a.eyeColor;
-      ctx.beginPath();
-      ctx.ellipse(-6.5, -59.5, 2.6, 3.1, 0, 0, Math.PI * 2);
-      ctx.ellipse(6.5, -59.5, 2.6, 3.1, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#FFFFFF';
-      ctx.beginPath();
-      ctx.arc(-5.6, -60.8, 1.0, 0, Math.PI * 2);
-      ctx.arc(7.4, -60.8, 1.0, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // Glasses accessory
-    if (a.accessory === 'glasses') {
-      ctx.strokeStyle = '#3C3530';
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      ctx.arc(-6.5, -59.5, 5.2, 0, Math.PI * 2);
-      ctx.arc(6.5, -59.5, 5.2, 0, Math.PI * 2);
-      ctx.moveTo(-1.3, -59.5);
-      ctx.lineTo(1.3, -59.5);
-      ctx.stroke();
-    }
-
-    // Hair bangs & cap
-    ctx.fillStyle = a.hairColor;
-    ctx.beginPath();
-    ctx.arc(0, -64, 19.6, Math.PI * 0.96, Math.PI * 2.04);
-    ctx.quadraticCurveTo(18, -56, 12, -58);
-    ctx.quadraticCurveTo(4, -66, -2, -62);
-    ctx.quadraticCurveTo(-10, -67, -14, -58);
-    ctx.closePath();
-    ctx.fill();
-
-    // Subtle hair clip if equipped
-    if (a.accessory === 'hairpin') {
-      ctx.strokeStyle = PALETTE.terra;
-      ctx.lineWidth = 2.6;
-      ctx.beginPath();
-      ctx.moveTo(6, -69);
-      ctx.lineTo(13, -67);
-      ctx.stroke();
-    }
-
-    // Overhead name tag (clean minimal label, zero giant bubble noise)
-    ctx.font = 'bold 11.5px sans-serif';
-    const label = p.isHost ? `★ ${p.name}` : p.name;
-    const tw = ctx.measureText(label).width;
-    ctx.fillStyle = isLocal ? 'rgba(22, 28, 40, 0.88)' : 'rgba(22, 28, 40, 0.72)';
-    ctx.beginPath();
-    ctx.roundRect(-tw / 2 - 7, -104, tw + 14, 19, 5);
-    ctx.fill();
-    ctx.fillStyle = isLocal ? PALETTE.chalkYellow : PALETTE.chalkWhite;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(label, 0, -94.2);
-
-    // Speech bubble above head if speaking
-    if (p.bubbleText && p.bubbleUntil && p.bubbleUntil > now) {
-      const txt = p.bubbleText.slice(0, 26);
-      ctx.font = 'bold 11px sans-serif';
-      const bw = Math.max(46, ctx.measureText(txt).width + 18);
-      ctx.fillStyle = '#F7F2E7';
-      ctx.strokeStyle = PALETTE.woodDark;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.roundRect(-bw / 2, -134, bw, 24, 7);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = PALETTE.inkDark;
-      ctx.fillText(txt, 0, -122);
-    }
-
-    ctx.restore();
-  }
-
   private drawDustMotes(ctx: CanvasRenderingContext2D) {
-    // Floating dust motes drifting softly in the sunset rays
     for (const m of this.dust) {
       const pulse = 0.55 + Math.sin(this.elapsed * 2 + m.phase) * 0.45;
       ctx.fillStyle = `rgba(255, 236, 204, ${m.a * pulse})`;
