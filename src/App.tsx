@@ -2499,23 +2499,31 @@ export function App() {
     []
   );
 
-  const handleDebugTeleportCarry = useCallback((target: 'pickup' | 'deliver') => {
-    const def = getTaskById('common_print_carry');
+  const handleDebugTeleportCarry = useCallback((target: 'pickup' | 'deliver', taskId?: string) => {
+    const cur = syncRef.current;
+    const myId = localPlayerIdRef.current;
+    const me = cur.players.find((p) => p.id === myId);
+    const chosenId = taskId ?? me?.carryingTaskId ?? 'cmn_carry_prints';
+    const def = getTaskById(chosenId);
     if (!def) return;
     const zone = target === 'pickup' ? def.startZones[0] : def.targetZones?.[0];
     if (!zone) return;
     schoolRendererRef.current?.teleportLocal(zone.x, zone.y);
-    showToast(target === 'pickup' ? '受取地点（2-A）へ移動しました' : '配達地点（職員室）へ移動しました');
+    showToast(`${zone.label}へ移動しました`);
   }, [showToast]);
 
   const handleDebugToggleCarry = useCallback(() => {
     const cur = syncRef.current;
     const myId = localPlayerIdRef.current;
     const me = cur.players.find((p) => p.id === myId);
-    const nextCarry = me?.carryingTaskId ? null : 'common_print_carry';
+    const cycle: Array<string | null> = ['cmn_carry_prints', 'cmn_carry_firstaid', 'cmn_carry_broom', null];
+    const idx = cycle.indexOf(me?.carryingTaskId ?? null);
+    const nextCarry = cycle[(idx + 1) % cycle.length];
     const nextTasks = myTasksRef.current.map((t) =>
-      t.taskId === 'common_print_carry'
-        ? { ...t, stage: nextCarry ? ('carrying' as const) : ('todo' as const) }
+      t.taskId === nextCarry
+        ? { ...t, stage: 'carrying' as const }
+        : t.taskId === me?.carryingTaskId
+        ? { ...t, stage: 'todo' as const }
         : t
     );
     myTasksRef.current = nextTasks;
@@ -2532,7 +2540,8 @@ export function App() {
         ),
       });
     }
-    showToast(nextCarry ? 'デバッグ：手持ち運搬 ON' : 'デバッグ：手持ち運搬 OFF');
+    const label = nextCarry ? getTaskById(nextCarry)?.shortLabel ?? nextCarry : 'OFF';
+    showToast(`デバッグ：手持ち運搬 → ${label}`);
   }, [commitAndBroadcast, showToast]);
 
   useEffect(() => {
@@ -2754,6 +2763,8 @@ export function App() {
                     mapId={syncState.rules.mapId}
                     stage={activeTaskModal.stage}
                     isCommon={activeTaskModal.isCommon}
+                    playerName={localPlayer?.name ?? 'あかね'}
+                    playerAppearance={myAppearance}
                     onComplete={handleTaskComplete}
                     onCancel={() => setActiveTaskModal(null)}
                   />

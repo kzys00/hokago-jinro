@@ -1077,6 +1077,69 @@ function drawCarriedItem(
       ctx.fillRect(-8, -2, 5, 1.5);
       break;
     }
+    case 'firstaid_box': {
+      // White medical case with crisp red cross & handle
+      ctx.fillStyle = '#F7F2E7';
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.roundRect(-12, -9, 24, 17, 3);
+      ctx.fill();
+      ctx.stroke();
+      // Top handle
+      ctx.strokeStyle = '#6B7280';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-4, -9);
+      ctx.lineTo(-4, -12.5);
+      ctx.lineTo(4, -12.5);
+      ctx.lineTo(4, -9);
+      ctx.stroke();
+      // Latch clasps
+      ctx.fillStyle = '#9E7B5B';
+      ctx.fillRect(-8, -9.5, 3, 3.2);
+      ctx.fillRect(5, -9.5, 3, 3.2);
+      // Red cross
+      ctx.fillStyle = '#D4655A';
+      ctx.fillRect(-2, -5.5, 4, 10);
+      ctx.fillRect(-5, -2.5, 10, 4);
+      break;
+    }
+    case 'broom_bucket': {
+      // Wooden mop leaning behind the bucket
+      ctx.save();
+      ctx.rotate(-0.28);
+      ctx.fillStyle = '#9E7B5B';
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 1.3;
+      ctx.fillRect(4, -24, 3.6, 26);
+      ctx.strokeRect(4, -24, 3.6, 26);
+      ctx.fillStyle = '#E6DFD3';
+      ctx.beginPath();
+      ctx.roundRect(1, -27, 9.5, 5, 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+      // Blue water bucket
+      ctx.fillStyle = '#5B82A6';
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(-11, -6);
+      ctx.lineTo(10, -6);
+      ctx.lineTo(8, 9);
+      ctx.lineTo(-9, 9);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      // Water sheen at rim
+      ctx.fillStyle = '#8CC2E0';
+      ctx.beginPath();
+      ctx.ellipse(-0.5, -5.5, 9.2, 2.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      break;
+    }
     case 'box': {
       ctx.fillStyle = '#B79573';
       ctx.strokeStyle = outline;

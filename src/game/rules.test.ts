@@ -57,7 +57,7 @@ test('defaultRules are valid and sanitizeRules enforces 4..20 player and role ca
   assert.equal(clampedSmall.pranksterCount, maxPrankstersForPlayers(4));
   assert.equal(clampedSmall.newspaperCount, 0);
   assert.equal(clampedSmall.seerCount, 0);
-  assert.equal(clampedSmall.taskCount, 3);
+  assert.equal(clampedSmall.taskCount, clampedSmall.commonTaskCount + clampedSmall.individualTaskCount);
   assert.equal(clampedSmall.killCooldownSec, 45);
   assert.equal(clampedSmall.studentVision, 1.5);
   assert.equal(clampedSmall.pranksterVision, 0.5);

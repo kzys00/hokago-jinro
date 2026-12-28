@@ -2,13 +2,15 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Package, X } from 'lucide-react';
 import { TaskDefinition } from '../game/taskRegistry';
 import { schoolAudio } from '../game/audio';
-import { MapId } from '../game/types';
+import { MapId, PlayerAppearance } from '../game/types';
 
 interface Props {
   task: TaskDefinition;
   mapId: MapId;
   stage: 'main' | 'pickup' | 'deliver';
   isCommon?: boolean;
+  playerName?: string;
+  playerAppearance?: PlayerAppearance;
   onComplete: (taskId: string, stage: 'main' | 'pickup' | 'deliver') => void;
   onCancel: () => void;
 }
@@ -18,6 +20,8 @@ export const TaskModal: React.FC<Props> = ({
   mapId,
   stage,
   isCommon = false,
+  playerName,
+  playerAppearance,
   onComplete,
   onCancel,
 }) => {
@@ -25,6 +29,23 @@ export const TaskModal: React.FC<Props> = ({
   const [stepCur, setStepCur] = useState(0);
   const [stepTotal, setStepTotal] = useState(1);
   const completedRef = useRef(false);
+  const onCompleteRef = useRef(onComplete);
+  const onCancelRef = useRef(onCancel);
+  const playerNameRef = useRef(playerName);
+  const playerAppearanceRef = useRef(playerAppearance);
+
+  useEffect(() => {
+    onCompleteRef.current = onComplete;
+  }, [onComplete]);
+  useEffect(() => {
+    onCancelRef.current = onCancel;
+  }, [onCancel]);
+  useEffect(() => {
+    playerNameRef.current = playerName;
+  }, [playerName]);
+  useEffect(() => {
+    playerAppearanceRef.current = playerAppearance;
+  }, [playerAppearance]);
 
   // Capture-phase Escape closes ONLY this task modal cleanly
   useEffect(() => {
@@ -32,12 +53,12 @@ export const TaskModal: React.FC<Props> = ({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onCancel();
+        onCancelRef.current();
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [onCancel]);
+  }, []);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -55,6 +76,8 @@ export const TaskModal: React.FC<Props> = ({
         difficulty: task.difficulty,
         carryVisual: task.carryVisual,
         label: task.title,
+        playerName: playerNameRef.current,
+        playerAppearance: playerAppearanceRef.current,
       },
       {
         onStep: (cur, total) => {
@@ -65,9 +88,9 @@ export const TaskModal: React.FC<Props> = ({
           if (completedRef.current) return;
           completedRef.current = true;
           schoolAudio.playTaskSfx(stage === 'pickup' ? 'pickup' : 'complete');
-          window.setTimeout(() => onComplete(task.id, stage), 240);
+          window.setTimeout(() => onCompleteRef.current(task.id, stage), 240);
         },
-        onCancel,
+        onCancel: () => onCancelRef.current(),
         playSfx: (name, param) => {
           schoolAudio.playTaskSfx(name, param);
         },
@@ -81,7 +104,7 @@ export const TaskModal: React.FC<Props> = ({
         // Ignore teardown issues on fast unmount
       }
     };
-  }, [task, mapId, stage, onComplete, onCancel]);
+  }, [task, mapId, stage]);
 
   const stageLabel =
     stage === 'pickup'
@@ -101,7 +124,7 @@ export const TaskModal: React.FC<Props> = ({
       <div
         data-testid="task-modal"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl overflow-hidden rounded-lg border-[8px] border-[#73573E] bg-[#283B33] shadow-[0_26px_64px_rgba(0,0,0,0.68)] anim-pop"
+        className="w-full max-w-2xl overflow-hidden rounded-lg border-[8px] border-[#73573E] bg-[#283B33] shadow-[0_26px_64px_rgba(0,0,0,0.68)]"
       >
         {/* Header bar styled as classroom cream paper memo strip */}
         <div className="flex items-center justify-between gap-3 border-b-2 border-[#73573E] bg-[#E6DFD3] px-4 py-2.5 text-[#262E3D]">

@@ -1,6 +1,20 @@
-import { CarryVisualId, MapId, TaskEngineTag } from '../types';
+import { CarryVisualId, MapId, PlayerAppearance, TaskEngineTag } from '../types';
 
-export type TaskSfxName = 'snap' | 'drop' | 'tick' | 'scrub' | 'tone' | 'pickup' | 'complete' | 'error' | 'tap';
+export type TaskSfxName =
+  | 'snap'
+  | 'drop'
+  | 'tick'
+  | 'scrub'
+  | 'tone'
+  | 'pickup'
+  | 'complete'
+  | 'error'
+  | 'tap'
+  | 'toss'
+  | 'swipe'
+  | 'beep_ok'
+  | 'water'
+  | 'latch';
 
 export interface TaskMountContext {
   taskId: string;
@@ -9,6 +23,8 @@ export interface TaskMountContext {
   difficulty: 1 | 2 | 3;
   carryVisual?: CarryVisualId;
   label?: string;
+  playerName?: string;
+  playerAppearance?: PlayerAppearance;
 }
 
 export interface TaskCallbacks {
@@ -79,10 +95,14 @@ export function createDprCanvasSurface(
     width = Math.max(280, Math.round(rect.width || container.clientWidth || 560));
     height = Math.max(minHeight, Math.round(rect.height || container.clientHeight || 360));
     dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    onResize?.(width, height);
+    const nextW = Math.round(width * dpr);
+    const nextH = Math.round(height * dpr);
+    if (canvas.width !== nextW || canvas.height !== nextH) {
+      canvas.width = nextW;
+      canvas.height = nextH;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      onResize?.(width, height);
+    }
   };
 
   syncSize();

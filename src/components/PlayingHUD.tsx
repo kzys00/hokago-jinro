@@ -112,7 +112,7 @@ interface Props {
   onDebugStartMeeting?: () => void;
   onDebugSetMeeting5s?: () => void;
   onDebugLaunchTask?: (taskId: string, stage: 'main' | 'pickup' | 'deliver') => void;
-  onDebugTeleportCarry?: (target: 'pickup' | 'deliver') => void;
+  onDebugTeleportCarry?: (target: 'pickup' | 'deliver', taskId?: string) => void;
   onDebugToggleCarry?: () => void;
 }
 
@@ -598,24 +598,57 @@ export const PlayingHUD: React.FC<Props> = ({
                       この枠の個別タスクは次バッチで追加予定（割当ガード有効）
                     </div>
                   ) : (
-                    <div className="flex flex-col gap-1">
-                      {filteredDebugTasks.map((t) => (
-                        <button
-                          key={t.id}
-                          type="button"
-                          data-testid={`debug-launch-task-${t.id}`}
-                          onClick={() => {
-                            onDebugLaunchTask(t.id, t.isCarry ? 'pickup' : 'main');
-                            setDebugOpen(false);
-                          }}
-                          className="flex items-center justify-between rounded bg-[#23322c] hover:bg-[#324a41] px-2 py-1 text-left text-[10.5px] font-bold text-[#e6dfd3] cursor-pointer"
-                        >
-                          <span className="truncate">{t.title}</span>
-                          <span className="ml-1 shrink-0 font-mono-code text-[9px] text-[#f5ce52]">
-                            {t.isCarry ? '運搬' : t.engineTags[0]}
-                          </span>
-                        </button>
-                      ))}
+                    <div className="flex flex-col gap-1 max-h-48 overflow-y-auto pr-0.5">
+                      {filteredDebugTasks.map((t) =>
+                        t.isCarry ? (
+                          <div
+                            key={t.id}
+                            className="flex items-center justify-between gap-1 rounded bg-[#23322c] px-2 py-1 text-[10px] font-bold text-[#e6dfd3]"
+                          >
+                            <span className="truncate">{t.shortLabel}</span>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                data-testid={`debug-launch-task-${t.id}-pickup`}
+                                onClick={() => {
+                                  onDebugLaunchTask(t.id, 'pickup');
+                                  setDebugOpen(false);
+                                }}
+                                className="rounded bg-[#345448] hover:bg-[#467262] px-1.5 py-0.5 text-[9.5px] font-bold text-[#f5ce52] cursor-pointer"
+                              >
+                                受取
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`debug-launch-task-${t.id}-deliver`}
+                                onClick={() => {
+                                  onDebugLaunchTask(t.id, 'deliver');
+                                  setDebugOpen(false);
+                                }}
+                                className="rounded bg-[#5c3e24] hover:bg-[#7d5532] px-1.5 py-0.5 text-[9.5px] font-bold text-[#ffd9ad] cursor-pointer"
+                              >
+                                配達
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <button
+                            key={t.id}
+                            type="button"
+                            data-testid={`debug-launch-task-${t.id}`}
+                            onClick={() => {
+                              onDebugLaunchTask(t.id, 'main');
+                              setDebugOpen(false);
+                            }}
+                            className="flex items-center justify-between rounded bg-[#23322c] hover:bg-[#324a41] px-2 py-1 text-left text-[10.5px] font-bold text-[#e6dfd3] cursor-pointer"
+                          >
+                            <span className="truncate">{t.title}</span>
+                            <span className="ml-1 shrink-0 font-mono-code text-[9px] text-[#f5ce52]">
+                              {t.engineTags[0]}
+                            </span>
+                          </button>
+                        )
+                      )}
                     </div>
                   )}
                 </div>

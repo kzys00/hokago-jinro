@@ -1,9 +1,15 @@
 import {
   mountCircuitWireEngine,
-  mountDragSnapEngine,
   mountScrubEraseEngine,
   TaskMountFn,
 } from './taskEngines';
+import {
+  mountCarryBroomTask,
+  mountCarryFirstAidTask,
+  mountCarryPrintsTask,
+  mountIdCardSwipeTask,
+  mountSchoolWiresTask,
+} from './commonTasksC1';
 import {
   CarryVisualId,
   MapId,
@@ -43,10 +49,163 @@ export interface TaskBlueprintSlot {
 export const ALL_MAP_IDS: MapId[] = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7'];
 
 /**
- * 基盤接続確認用の最小実装タスク3種。
- * （※全15共通＋各マップ10種の個別タスク本実装バッチは次ターン以降で追加予定）
+ * 実装済みタスク登録表。
+ * 共通タスク Batch C-1（1〜5 / 15）＋基盤接続タスクを収録。
  */
 export const TASK_REGISTRY: TaskDefinition[] = [
+  // ── Batch C-1 (1–5 / 15) ──
+  {
+    id: 'cmn_carry_prints',
+    title: 'プリント束の回収＆配布',
+    shortLabel: 'プリント配布',
+    scope: 'common',
+    isCarry: true,
+    carryVisual: 'print_stack',
+    startZones: [
+      {
+        id: 'zone_staff_copier',
+        roomId: 'staff',
+        roomName: '職員室',
+        label: '職員室 印刷棚',
+        x: 1770,
+        y: 368,
+        radius: 90,
+      },
+    ],
+    targetZones: [
+      {
+        id: 'zone_2a_distribute',
+        roomId: 'class_2a',
+        roomName: '2年A組',
+        label: '2-A 配布卓',
+        x: 520,
+        y: 468,
+        radius: 90,
+      },
+    ],
+    engineTags: ['dragSnap', 'ruleSort'],
+    difficulty: 1,
+    estimatedSec: 18,
+    implemented: true,
+    mount: mountCarryPrintsTask,
+  },
+  {
+    id: 'cmn_carry_firstaid',
+    title: '救急箱の急送',
+    shortLabel: '救急箱急送',
+    scope: 'common',
+    isCarry: true,
+    carryVisual: 'firstaid_box',
+    startZones: [
+      {
+        id: 'zone_infirmary_kit',
+        roomId: 'infirmary',
+        roomName: '保健室',
+        label: '保健室 救護棚',
+        x: 2020,
+        y: 1618,
+        radius: 90,
+      },
+    ],
+    targetZones: [
+      {
+        id: 'zone_courtyard_mat',
+        roomId: 'courtyard',
+        roomName: '中庭',
+        label: '中庭 救護マット',
+        x: 1320,
+        y: 1080,
+        radius: 92,
+      },
+    ],
+    engineTags: ['dragSnap', 'orderPuzzle'],
+    difficulty: 1,
+    estimatedSec: 20,
+    implemented: true,
+    mount: mountCarryFirstAidTask,
+  },
+  {
+    id: 'cmn_carry_broom',
+    title: '掃除用具＆バケツ運搬',
+    shortLabel: 'バケツ掃除',
+    scope: 'common',
+    isCarry: true,
+    carryVisual: 'broom_bucket',
+    startZones: [
+      {
+        id: 'zone_cafeteria_sink',
+        roomId: 'cafeteria',
+        roomName: '配膳室',
+        label: '配膳室 水道',
+        x: 2620,
+        y: 1510,
+        radius: 92,
+      },
+    ],
+    targetZones: [
+      {
+        id: 'zone_entrance_spill',
+        roomId: 'entrance',
+        roomName: '昇降口',
+        label: '昇降口 泥汚れ',
+        x: 1520,
+        y: 1620,
+        radius: 92,
+      },
+    ],
+    engineTags: ['timingStop', 'scrubErase'],
+    difficulty: 2,
+    estimatedSec: 22,
+    implemented: true,
+    mount: mountCarryBroomTask,
+  },
+  {
+    id: 'cmn_idcard',
+    title: '生徒証スワイプ',
+    shortLabel: '生徒証認証',
+    scope: 'common',
+    isCarry: false,
+    startZones: [
+      {
+        id: 'zone_staff_reader',
+        roomId: 'staff',
+        roomName: '職員室',
+        label: '職員室 受付リーダー',
+        x: 1270,
+        y: 368,
+        radius: 88,
+      },
+    ],
+    engineTags: ['timingStop'],
+    difficulty: 1,
+    estimatedSec: 7,
+    implemented: true,
+    mount: mountIdCardSwipeTask,
+  },
+  {
+    id: 'cmn_wires',
+    title: '分電盤・配電ワイヤーつなぎ',
+    shortLabel: '分電盤配線',
+    scope: 'common',
+    isCarry: false,
+    startZones: [
+      {
+        id: 'zone_hall_breaker',
+        roomId: 'hall_north',
+        roomName: '北廊下',
+        label: '北廊下 分電盤',
+        x: 1270,
+        y: 670,
+        radius: 88,
+      },
+    ],
+    engineTags: ['circuitWire'],
+    difficulty: 2,
+    estimatedSec: 12,
+    implemented: true,
+    mount: mountSchoolWiresTask,
+  },
+  // ── 既存基盤接続タスク ──
   {
     id: 'common_chalkboard_wipe',
     title: '黒板の落書き消し',
@@ -69,41 +228,6 @@ export const TASK_REGISTRY: TaskDefinition[] = [
     estimatedSec: 8,
     implemented: true,
     mount: mountScrubEraseEngine,
-  },
-  {
-    id: 'common_print_carry',
-    title: '配布プリントの運搬',
-    shortLabel: 'プリント運搬',
-    scope: 'common',
-    isCarry: true,
-    carryVisual: 'print_stack',
-    startZones: [
-      {
-        id: 'zone_2a_prints',
-        roomId: 'class_2a',
-        roomName: '2年A組',
-        label: '2-A 教卓前',
-        x: 520,
-        y: 468,
-        radius: 86,
-      },
-    ],
-    targetZones: [
-      {
-        id: 'zone_staff_desk',
-        roomId: 'staff',
-        roomName: '職員室',
-        label: '職員室 受付机',
-        x: 1270,
-        y: 368,
-        radius: 90,
-      },
-    ],
-    engineTags: ['dragSnap'],
-    difficulty: 1,
-    estimatedSec: 16,
-    implemented: true,
-    mount: mountDragSnapEngine,
   },
   {
     id: 'm1_broadcast_wire',
@@ -134,16 +258,16 @@ export const TASK_REGISTRY: TaskDefinition[] = [
 const IMPLEMENTED_IDS = new Set(TASK_REGISTRY.filter((t) => t.implemented).map((t) => t.id));
 
 const COMMON_BLUEPRINT_SLOTS: Array<Omit<TaskBlueprintSlot, 'scope' | 'implemented'>> = [
-  { id: 'common_chalkboard_wipe', title: '黒板の落書き消し', isCarry: false, engineTags: ['scrubErase'] },
-  { id: 'common_print_carry', title: '配布プリントの運搬', isCarry: true, engineTags: ['dragSnap'] },
-  { id: 'common_shoe_locker', title: '下駄箱の札合わせ', isCarry: false, engineTags: ['dragSnap'] },
-  { id: 'common_clock_sync', title: '校内時計の同期', isCarry: false, engineTags: ['precisionDial'] },
-  { id: 'common_breaker_wire', title: '分電盤の配線確認', isCarry: false, engineTags: ['circuitWire'] },
+  { id: 'cmn_carry_prints', title: 'プリント束の回収＆配布', isCarry: true, engineTags: ['dragSnap', 'ruleSort'] },
+  { id: 'cmn_carry_firstaid', title: '救急箱の急送', isCarry: true, engineTags: ['dragSnap', 'orderPuzzle'] },
+  { id: 'cmn_carry_broom', title: '掃除用具＆バケツ運搬', isCarry: true, engineTags: ['timingStop', 'scrubErase'] },
+  { id: 'cmn_idcard', title: '生徒証スワイプ', isCarry: false, engineTags: ['timingStop'] },
+  { id: 'cmn_wires', title: '分電盤・配電ワイヤーつなぎ', isCarry: false, engineTags: ['circuitWire'] },
   { id: 'common_book_return', title: '図書カードの仕分け', isCarry: false, engineTags: ['ruleSort'] },
   { id: 'common_journal_order', title: '日誌の並び替え', isCarry: false, engineTags: ['orderPuzzle'] },
   { id: 'common_locker_code', title: '備品庫の番号解除', isCarry: false, engineTags: ['codeDecode'] },
   { id: 'common_bell_timing', title: '予鈴スイッチ調整', isCarry: false, engineTags: ['timingStop'] },
-  { id: 'common_window_wipe', title: '廊下ガラスの曇り取り', isCarry: false, engineTags: ['scrubErase'] },
+  { id: 'common_chalkboard_wipe', title: '黒板の落書き消し', isCarry: false, engineTags: ['scrubErase'] },
   { id: 'common_chalk_box_carry', title: 'チョーク箱の補充', isCarry: true, engineTags: ['dragSnap'] },
   { id: 'common_tray_balance', title: '給食トレイの配膳', isCarry: true, engineTags: ['balanceHold'] },
   { id: 'common_chime_memory', title: '校歌メロディ確認', isCarry: false, engineTags: ['sequenceMemory'] },

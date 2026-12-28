@@ -445,6 +445,115 @@ class SchoolAudioEngine {
       return;
     }
 
+    if (name === 'toss') {
+      // Soft crisp paper stack "トスッ！" thump + rustle
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(195 + param * 18, now);
+      osc.frequency.exponentialRampToValueAtTime(92, now + 0.085);
+      gain.gain.setValueAtTime(0.14 * this.volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.1);
+
+      const len = Math.floor(ctx.sampleRate * 0.055);
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        data[i] = (Math.random() * 2 - 1) * (1 - i / len) * 0.2;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 1800;
+      const ng = ctx.createGain();
+      ng.gain.setValueAtTime(0.08 * this.volume, now);
+      ng.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+      src.connect(filter).connect(ng).connect(ctx.destination);
+      src.start(now);
+      return;
+    }
+
+    if (name === 'swipe') {
+      const len = Math.floor(ctx.sampleRate * 0.075);
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.sin((i / len) * Math.PI) * 0.24;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(900 + param * 400, now);
+      filter.frequency.exponentialRampToValueAtTime(2800, now + 0.07);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.095 * this.volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+      src.connect(filter).connect(gain).connect(ctx.destination);
+      src.start(now);
+      return;
+    }
+
+    if (name === 'beep_ok') {
+      // Crisp school card reader "ピッ！" double-chirp
+      [1174.66, 1567.98].forEach((f, i) => {
+        const t = now + i * 0.055;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(f, t);
+        gain.gain.setValueAtTime(0.11 * this.volume, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.13);
+      });
+      return;
+    }
+
+    if (name === 'water') {
+      const len = Math.floor(ctx.sampleRate * 0.06);
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.sin((i / len) * Math.PI) * 0.22;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 620 + Math.max(0, Math.min(1, param)) * 880;
+      filter.Q.value = 2.4;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.085 * this.volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.062);
+      src.connect(filter).connect(gain).connect(ctx.destination);
+      src.start(now);
+      return;
+    }
+
+    if (name === 'latch') {
+      // Mechanical buckle click / heavy breaker thump
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(param > 0 ? 310 : 185, now);
+      osc.frequency.exponentialRampToValueAtTime(param > 0 ? 110 : 68, now + 0.065);
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 1100;
+      gain.gain.setValueAtTime(0.11 * this.volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+      osc.connect(filter).connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.075);
+      return;
+    }
+
     if (name === 'error') {
       this.playError();
       return;

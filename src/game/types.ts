@@ -28,6 +28,8 @@ export type TaskEngineTag =
 
 export type CarryVisualId =
   | 'print_stack'
+  | 'firstaid_box'
+  | 'broom_bucket'
   | 'box'
   | 'tray'
   | 'flask_rack'
