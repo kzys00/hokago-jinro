@@ -17,7 +17,12 @@ export type TaskSfxName =
   | 'latch'
   | 'rumble'
   | 'click_lock'
-  | 'rotate';
+  | 'rotate'
+  | 'scale_note'
+  | 'can_drop'
+  | 'pin_pop'
+  | 'wave_ping'
+  | 'paper_rip';
 
 export interface TaskMountContext {
   taskId: string;

@@ -599,6 +599,111 @@ class SchoolAudioEngine {
       return;
     }
 
+    if (name === 'scale_note') {
+      // Ascending C-major scale (10 steps: Do..Mi+) for cmn_vending
+      const scale = [523.25, 587.33, 659.25, 698.46, 783.99, 880.0, 987.77, 1046.5, 1174.66, 1318.51];
+      const idx = Math.max(0, Math.min(scale.length - 1, Math.round(param)));
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(scale[idx], now);
+      gain.gain.setValueAtTime(0.13 * this.volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.22);
+      return;
+    }
+
+    if (name === 'can_drop') {
+      // Vending machine metal clunk + bounce ("ガコン！")
+      [0, 0.11].forEach((offset, i) => {
+        const t = now + offset;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(i === 0 ? 185 : 240, t);
+        osc.frequency.exponentialRampToValueAtTime(i === 0 ? 72 : 115, t + 0.09);
+        gain.gain.setValueAtTime((i === 0 ? 0.24 : 0.12) * this.volume, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.11);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.12);
+      });
+      return;
+    }
+
+    if (name === 'pin_pop') {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(560, now);
+      osc.frequency.exponentialRampToValueAtTime(1180, now + 0.045);
+      gain.gain.setValueAtTime(0.11 * this.volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.06);
+      return;
+    }
+
+    if (name === 'paper_rip') {
+      const len = Math.floor(ctx.sampleRate * 0.14);
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        data[i] = (Math.random() * 2 - 1) * (1 - (i / len) * 0.5) * 0.25;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(1200, now);
+      filter.frequency.exponentialRampToValueAtTime(2800, now + 0.13);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.11 * this.volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+      src.connect(filter).connect(gain).connect(ctx.destination);
+      src.start(now);
+      return;
+    }
+
+    if (name === 'wave_ping') {
+      // param = match accuracy [0..1]; blends static noise into pure harmonic sine tone
+      const match = Math.max(0, Math.min(1, param));
+      if (match > 0.2) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(340 + match * 560, now);
+        gain.gain.setValueAtTime(0.045 * match * this.volume, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.1);
+      }
+      if (match < 0.85) {
+        const noiseAmt = 1 - match;
+        const len = Math.floor(ctx.sampleRate * 0.055);
+        const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+        const data = buf.getChannelData(0);
+        for (let i = 0; i < len; i++) {
+          data[i] = (Math.random() * 2 - 1) * Math.sin((i / len) * Math.PI) * 0.22;
+        }
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        const filter = ctx.createBiquadFilter();
+        filter.type = 'bandpass';
+        filter.frequency.value = 1100 + match * 900;
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.07 * noiseAmt * this.volume, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.058);
+        src.connect(filter).connect(gain).connect(ctx.destination);
+        src.start(now);
+      }
+      return;
+    }
+
     if (name === 'error') {
       this.playError();
       return;

@@ -17,6 +17,13 @@ import {
   mountWindowLatchTask,
 } from './commonTasksC2';
 import {
+  mountAttendanceFixTask,
+  mountDataWaveDownloadTask,
+  mountPosterSwapTask,
+  mountUmbrellaSortTask,
+  mountVendingOrderTask,
+} from './commonTasksC3';
+import {
   CarryVisualId,
   MapId,
   TaskEngineTag,
@@ -56,7 +63,7 @@ export const ALL_MAP_IDS: MapId[] = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7'];
 
 /**
  * 実装済みタスク登録表。
- * 共通タスク Batch C-1（1〜5 / 15）＋ Batch C-2（6〜10 / 15）＋基盤接続タスクを収録。
+ * 共通タスク全15種（Batch C-1: 1〜5 / C-2: 6〜10 / C-3: 11〜15）＋基盤接続タスクを収録。
  */
 export const TASK_REGISTRY: TaskDefinition[] = [
   // ── Batch C-1 (1–5 / 15) ──
@@ -327,6 +334,122 @@ export const TASK_REGISTRY: TaskDefinition[] = [
     implemented: true,
     mount: mountClockBatteryTask,
   },
+  // ── Batch C-3 (11–15 / 15) ──
+  {
+    id: 'cmn_attendance',
+    title: '出席簿＆時間割の誤記3箇所訂正',
+    shortLabel: '出席簿訂正',
+    scope: 'common',
+    isCarry: false,
+    startZones: [
+      {
+        id: 'zone_staff_attendance',
+        roomId: 'staff',
+        roomName: '職員室',
+        label: '職員室 出席簿台',
+        x: 1520,
+        y: 185,
+        radius: 90,
+      },
+    ],
+    engineTags: ['ruleSort', 'codeDecode'],
+    difficulty: 2,
+    estimatedSec: 16,
+    implemented: true,
+    mount: mountAttendanceFixTask,
+  },
+  {
+    id: 'cmn_vending',
+    title: '自販機1〜10番号順テスト',
+    shortLabel: '自販機点検',
+    scope: 'common',
+    isCarry: false,
+    startZones: [
+      {
+        id: 'zone_south_vending',
+        roomId: 'hall_south',
+        roomName: '南廊下',
+        label: '南廊下 自販機',
+        x: 1520,
+        y: 1330,
+        radius: 90,
+      },
+    ],
+    engineTags: ['sequenceMemory', 'orderPuzzle'],
+    difficulty: 1,
+    estimatedSec: 11,
+    implemented: true,
+    mount: mountVendingOrderTask,
+  },
+  {
+    id: 'cmn_download',
+    title: '校内データ波形転送',
+    shortLabel: '波形転送',
+    scope: 'common',
+    isCarry: false,
+    startZones: [
+      {
+        id: 'zone_sci_wave',
+        roomId: 'science',
+        roomName: '理科室',
+        label: '理科室 記録端末',
+        x: 2628,
+        y: 1178,
+        radius: 90,
+      },
+    ],
+    engineTags: ['waveSync', 'precisionDial'],
+    difficulty: 2,
+    estimatedSec: 15,
+    implemented: true,
+    mount: mountDataWaveDownloadTask,
+  },
+  {
+    id: 'cmn_poster',
+    title: '掲示ポスター張り替え＆四隅画鋲',
+    shortLabel: 'ポスター替',
+    scope: 'common',
+    isCarry: false,
+    startZones: [
+      {
+        id: 'zone_art_poster',
+        roomId: 'art',
+        roomName: '美術室',
+        label: '美術室 掲示板',
+        x: 420,
+        y: 1546,
+        radius: 92,
+      },
+    ],
+    engineTags: ['dragSnap', 'balanceHold'],
+    difficulty: 2,
+    estimatedSec: 18,
+    implemented: true,
+    mount: mountPosterSwapTask,
+  },
+  {
+    id: 'cmn_umbrella',
+    title: '傘立て整理（分類＆向き揃え）',
+    shortLabel: '傘立て整理',
+    scope: 'common',
+    isCarry: false,
+    startZones: [
+      {
+        id: 'zone_entrance_umbrella',
+        roomId: 'entrance',
+        roomName: '昇降口',
+        label: '昇降口 傘立て',
+        x: 1450,
+        y: 1500,
+        radius: 90,
+      },
+    ],
+    engineTags: ['ruleSort', 'dragSnap'],
+    difficulty: 2,
+    estimatedSec: 16,
+    implemented: true,
+    mount: mountUmbrellaSortTask,
+  },
   // ── 既存基盤接続タスク ──
   {
     id: 'm1_broadcast_wire',
@@ -367,11 +490,11 @@ const COMMON_BLUEPRINT_SLOTS: Array<Omit<TaskBlueprintSlot, 'scope' | 'implement
   { id: 'cmn_window', title: '引き違い窓密着＆クレセント錠', isCarry: false, engineTags: ['dragSnap', 'precisionDial'] },
   { id: 'cmn_locker', title: 'ロッカー用具テトリス収納', isCarry: false, engineTags: ['orderPuzzle', 'dragSnap'] },
   { id: 'cmn_clock', title: '壁時計の電池交換＆時刻合わせ', isCarry: false, engineTags: ['precisionDial', 'orderPuzzle'] },
-  { id: 'common_chalk_box_carry', title: 'チョーク箱の補充', isCarry: true, engineTags: ['dragSnap'] },
-  { id: 'common_tray_balance', title: '給食トレイの配膳', isCarry: true, engineTags: ['balanceHold'] },
-  { id: 'common_chime_memory', title: '校歌メロディ確認', isCarry: false, engineTags: ['sequenceMemory'] },
-  { id: 'common_radio_wave', title: '非常ラジオ波形同調', isCarry: false, engineTags: ['waveSync'] },
-  { id: 'common_marble_maze', title: '鍵置き場の整理', isCarry: false, engineTags: ['tiltPhysics'] },
+  { id: 'cmn_attendance', title: '出席簿＆時間割の誤記3箇所訂正', isCarry: false, engineTags: ['ruleSort', 'codeDecode'] },
+  { id: 'cmn_vending', title: '自販機1〜10番号順テスト', isCarry: false, engineTags: ['sequenceMemory', 'orderPuzzle'] },
+  { id: 'cmn_download', title: '校内データ波形転送', isCarry: false, engineTags: ['waveSync', 'precisionDial'] },
+  { id: 'cmn_poster', title: '掲示ポスター張り替え＆四隅画鋲', isCarry: false, engineTags: ['dragSnap', 'balanceHold'] },
+  { id: 'cmn_umbrella', title: '傘立て整理（分類＆向き揃え）', isCarry: false, engineTags: ['ruleSort', 'dragSnap'] },
 ];
 
 const MAP_TITLES: Record<MapId, string[]> = {
