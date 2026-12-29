@@ -1,12 +1,12 @@
 import React, { useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
   Bell,
   Camera,
   CheckSquare,
   ClipboardCheck,
-  Eye,
   FileWarning,
   Ghost,
   Images,
@@ -16,11 +16,11 @@ import {
   Radio,
   Settings,
   Shirt,
-  Sparkles,
   Volume2,
   VolumeX,
   Wind,
   Wrench,
+  X,
   ZapOff,
 } from 'lucide-react';
 import {
@@ -30,8 +30,8 @@ import {
   RoleId,
   SabotageId,
   SabotageState,
-  SeerCheckResult,
   TaskBarMode,
+  VitalsEntry,
 } from '../game/types';
 import { ALL_MAP_IDS, getBlueprintCounts, getTaskById, getTasksByFilter } from '../game/taskRegistry';
 import { roleDisplayName } from '../game/rules';
@@ -61,10 +61,8 @@ export interface PlayingActionState {
   canPhoto: boolean;
   photoCharges: number;
   photoCooldown: number;
-  canSeer: boolean;
-  seerTargetName: string | null;
-  seerCharges: number;
-  seerCooldown: number;
+  ventCooldown: number;
+  ventDwellLeft: number | null;
   commsActive: boolean;
 }
 
@@ -88,7 +86,10 @@ interface Props {
   actions: PlayingActionState;
   latestPhotos: PhotoEvidence[];
   photoToast: PhotoEvidence | null;
-  seerResults: SeerCheckResult[];
+  vitalsEntries: VitalsEntry[];
+  vitalsOpen: boolean;
+  vitalsBattery: number;
+  vitalsMaxBattery: number;
   getTelemetry: () => LiveMinimapTelemetry | null;
   onToggleMap: () => void;
   onToggleMute: () => void;
@@ -106,7 +107,7 @@ interface Props {
   onTakePhoto: () => void;
   onOpenCameraRoll: () => void;
   onInspectPhoto: (photo: PhotoEvidence) => void;
-  onSeerInspect: () => void;
+  onToggleVitals: () => void;
   onSwitchSoloRole?: (role: RoleId) => void;
   onDebugCapturePhoto?: () => void;
   onDebugStartMeeting?: () => void;
@@ -119,7 +120,8 @@ interface Props {
 function roleAccent(role: RoleId): string {
   if (role === 'prankster') return 'text-[#e37d72] border-[#d4655a]/45 bg-[#d4655a]/16';
   if (role === 'newspaper') return 'text-[#87b5df] border-[#5b82a6]/45 bg-[#5b82a6]/16';
-  if (role === 'seer') return 'text-[#c9a9db] border-[#8e739b]/45 bg-[#8e739b]/16';
+  if (role === 'engineer') return 'text-[#f5cf87] border-[#d99b43]/45 bg-[#d99b43]/16';
+  if (role === 'scientist') return 'text-[#8ee0d9] border-[#4ea59e]/45 bg-[#4ea59e]/16';
   return 'text-[#89c4ab] border-[#6ba38d]/45 bg-[#6ba38d]/16';
 }
 
@@ -209,7 +211,10 @@ export const PlayingHUD: React.FC<Props> = ({
   actions,
   latestPhotos,
   photoToast,
-  seerResults,
+  vitalsEntries,
+  vitalsOpen,
+  vitalsBattery,
+  vitalsMaxBattery,
   getTelemetry,
   onToggleMap,
   onToggleMute,
@@ -227,7 +232,7 @@ export const PlayingHUD: React.FC<Props> = ({
   onTakePhoto,
   onOpenCameraRoll,
   onInspectPhoto,
-  onSeerInspect,
+  onToggleVitals,
   onSwitchSoloRole,
   onDebugCapturePhoto,
   onDebugStartMeeting,
@@ -350,11 +355,11 @@ export const PlayingHUD: React.FC<Props> = ({
           </div>
         )}
 
-        {/* Solo-only subtle quick role switcher for effortless testing of all 4 roles */}
+        {/* Solo-only subtle quick role switcher for effortless testing of all 5 roles */}
         {isSolo && onSwitchSoloRole && (
-          <div className="glass-panel-soft flex items-center gap-1 rounded-md px-2 py-1 text-[10px] text-[#f1efea]/65 w-fit">
+          <div className="glass-panel-soft flex flex-wrap items-center gap-1 rounded-md px-2 py-1 text-[10px] text-[#f1efea]/65 w-fit">
             <span className="mr-0.5 whitespace-nowrap">試遊:</span>
-            {(['student', 'prankster', 'newspaper', 'seer'] as RoleId[]).map((r) => (
+            {(['student', 'prankster', 'newspaper', 'engineer', 'scientist'] as RoleId[]).map((r) => (
               <button
                 key={r}
                 type="button"
@@ -366,13 +371,21 @@ export const PlayingHUD: React.FC<Props> = ({
                     : 'hover:bg-[#f1efea]/12 text-[#f1efea]/70'
                 }`}
               >
-                {r === 'student' ? '生徒' : r === 'prankster' ? 'イタズラ' : r === 'newspaper' ? '新聞' : '占い'}
+                {r === 'student'
+                  ? '生徒'
+                  : r === 'prankster'
+                  ? 'イタズラ'
+                  : r === 'newspaper'
+                  ? '新聞'
+                  : r === 'engineer'
+                  ? '整備'
+                  : '保健'}
               </button>
             ))}
           </div>
         )}
 
-        {/* Newspaper / Seer quick private evidence memos */}
+        {/* Newspaper quick private evidence memos */}
         {localRole === 'newspaper' && latestPhotos.length > 0 && (
           <button
             type="button"
@@ -382,19 +395,6 @@ export const PlayingHUD: React.FC<Props> = ({
             <Camera className="h-3.5 w-3.5" />
             <span>証拠写真 {latestPhotos.length}/3 枚（確認）</span>
           </button>
-        )}
-        {localRole === 'seer' && seerResults.length > 0 && (
-          <div className="glass-panel-soft rounded-md px-2.5 py-1.5 text-[11px] flex flex-col gap-0.5 w-fit border border-[#8e739b]/35">
-            {seerResults.slice(-2).map((res) => (
-              <div key={res.targetId} className="flex items-center gap-1.5 text-[#f1efea]">
-                <Eye className="h-3 w-3 text-[#c9a9db]" />
-                <span>{res.targetName}：</span>
-                <span className={res.isPrankster ? 'font-bold text-[#e37d72]' : 'font-bold text-[#89c4ab]'}>
-                  {res.isPrankster ? 'イタズラ屋（黒）' : '生徒陣営（シロ）'}
-                </span>
-              </div>
-            ))}
-          </div>
         )}
       </div>
 
@@ -874,26 +874,44 @@ export const PlayingHUD: React.FC<Props> = ({
             </div>
           )}
 
-          {/* Seer Inspect */}
-          {localRole === 'seer' && (
+          {/* Scientist Portable Vitals Monitor */}
+          {localRole === 'scientist' && (
             <ActionButton
-              testId="btn-seer"
-              label="占い"
+              testId="btn-vitals"
+              label={vitalsOpen ? '閉じる' : 'バイタル'}
               subLabel={
                 actions.commsActive
                   ? '妨害中'
-                  : actions.seerTargetName ?? `残${actions.seerCharges}`
+                  : `残${Math.ceil(vitalsBattery)}s`
               }
               hotkey="F"
-              icon={<Sparkles className="h-5 w-5" />}
-              active={actions.canSeer && !actions.commsActive}
-              cooldown={actions.seerCooldown}
-              accent="purple"
-              onClick={onSeerInspect}
+              icon={<Activity className="h-5 w-5" />}
+              active={vitalsOpen || (!actions.commsActive && vitalsBattery > 0)}
+              accent="blue"
+              onClick={onToggleVitals}
             />
           )}
 
-          {/* Prankster Kit: Sabotage + Vent + Kill */}
+          {/* Engineer Vent Access (with cooldown + dwell limit) */}
+          {localRole === 'engineer' && (
+            <ActionButton
+              testId="btn-vent"
+              label={actions.inVentId ? '脱出' : '抜け道'}
+              subLabel={
+                actions.inVentId && actions.ventDwellLeft !== null
+                  ? `残${Math.ceil(actions.ventDwellLeft)}s`
+                  : undefined
+              }
+              hotkey="V"
+              icon={<Wind className="h-5 w-5" />}
+              active={actions.canVent || Boolean(actions.inVentId)}
+              cooldown={actions.inVentId ? 0 : actions.ventCooldown}
+              accent="amber"
+              onClick={onToggleVent}
+            />
+          )}
+
+          {/* Prankster Kit: Sabotage + Vent + Prank Trap */}
           {localRole === 'prankster' && (
             <>
               <ActionButton
@@ -918,8 +936,8 @@ export const PlayingHUD: React.FC<Props> = ({
               />
               <ActionButton
                 testId="btn-kill"
-                label="反省文"
-                subLabel={actions.killTargetName ?? '100枚'}
+                label="イタズラ"
+                subLabel={actions.killTargetName ?? 'トラップ'}
                 hotkey="Q"
                 icon={<FileWarning className="h-5 w-5" />}
                 active={actions.canKill}
@@ -929,6 +947,74 @@ export const PlayingHUD: React.FC<Props> = ({
               />
             </>
           )}
+        </div>
+      )}
+
+      {/* Portable Vitals Roster Drawer (Scientist) */}
+      {localRole === 'scientist' && vitalsOpen && localAlive && (
+        <div
+          data-testid="vitals-panel"
+          className="fixed bottom-28 right-4 sm:right-6 z-30 pointer-events-auto w-[280px] sm:w-[320px] rounded-xl border border-[#4ea59e]/50 bg-[#142026]/94 p-3 text-[#f1efea] shadow-[0_18px_46px_rgba(0,0,0,0.62)] backdrop-blur-md"
+        >
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#f1efea]/14">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-[#8ee0d9]">
+              <Activity className="h-4 w-4" />
+              <span>保健室バイタル端末</span>
+            </div>
+            <button
+              type="button"
+              onClick={onToggleVitals}
+              aria-label="バイタル端末を閉じる"
+              className="p-0.5 rounded hover:bg-white/10 text-[#f1efea]/70 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="mt-2 mb-2.5 flex items-center gap-2 text-[10px]">
+            <span className="text-[#f1efea]/70">電池</span>
+            <div className="flex-1 h-2 rounded-full bg-black/40 overflow-hidden border border-white/10">
+              <div
+                className={`h-full transition-all ${
+                  vitalsBattery <= 4 ? 'bg-[#d4655a]' : 'bg-[#6ba38d]'
+                }`}
+                style={{ width: `${Math.max(0, Math.min(100, (vitalsBattery / Math.max(1, vitalsMaxBattery)) * 100))}%` }}
+              />
+            </div>
+            <span className="font-mono-code font-bold text-[#8ee0d9] w-8 text-right">
+              {Math.ceil(vitalsBattery)}s
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5 max-h-52 overflow-y-auto pr-0.5 school-scroll">
+            {vitalsEntries.map((entry) => (
+              <div
+                key={entry.id}
+                className={`flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[10.5px] ${
+                  entry.status === 'ok'
+                    ? 'border-[#6ba38d]/35 bg-[#1b2e2c]/80'
+                    : entry.status === 'trapped'
+                    ? 'border-[#d4655a]/55 bg-[#3a1f1e]/85'
+                    : 'border-white/10 bg-[#1a2029]/60 opacity-60'
+                }`}
+              >
+                <span
+                  className="h-2.5 w-2.5 rounded-full shrink-0 border border-white/50"
+                  style={{ backgroundColor: entry.color }}
+                />
+                <span className="truncate flex-1 font-semibold">{entry.name}</span>
+                <span
+                  className={`font-mono-code font-bold text-[9px] shrink-0 ${
+                    entry.status === 'ok'
+                      ? 'text-[#89c4ab]'
+                      : entry.status === 'trapped'
+                      ? 'text-[#f39e95]'
+                      : 'text-[#f1efea]/55'
+                  }`}
+                >
+                  {entry.status === 'ok' ? 'OK' : entry.status === 'trapped' ? '罠!' : '退場'}
+                </span>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

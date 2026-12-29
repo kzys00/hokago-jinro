@@ -9,7 +9,7 @@ import {
   SabotageState,
   TaskZone,
 } from './types';
-import { getTaskById } from './taskRegistry';
+import { getEligibleTasksForMap, getTaskById } from './taskRegistry';
 import { PALETTE } from './palette';
 import { CachedPatterns, buildCachedPatterns } from './textures';
 import { drawStudentCharacter } from './characterRenderer';
@@ -50,6 +50,7 @@ import {
   findNearestSabotagePanel,
   findNearestTarget,
   findNearestVent,
+  getLinkedVents,
   isNearEmergencyBell,
   killRangePx,
 } from './gameLogic';
@@ -75,7 +76,6 @@ export interface LiveActionContext {
   roomId: string;
   roomName: string;
   nearestKillTarget: PlayerState | null;
-  nearestSeerTarget: PlayerState | null;
   nearestBody: BodyEvidence | null;
   nearestVentId: string | null;
   nearestPanelSabotageId: 'blackout' | 'bell_alarm' | 'comms' | null;
@@ -109,6 +109,7 @@ export interface SchoolCanvasCallbacks {
   onBotKill?: (killerId: string, victimId: string, x: number, y: number, roomId: string, roomName: string) => void;
   onBotReport?: (reporterId: string, bodyId: string) => void;
   onBotSabotage?: (sabotageId: SabotageId) => void;
+  onBotRepair?: (botId: string, sabotageId: SabotageId) => void;
   onBotPhoto?: (photographerId: string, capture: CapturedEvidenceResult) => void;
 }
 
@@ -173,6 +174,14 @@ interface BotAgent {
   lastCheckX: number;
   lastCheckY: number;
   walkPhaseSeed: number;
+  /** Role-fulfilling AI state */
+  carryingTaskId: string | null;
+  activeTaskId: string | null;
+  taskStage: 'pickup' | 'deliver' | 'main' | null;
+  ventCooldown: number;
+  escapeAfterKill: boolean;
+  repairTargetSabotageId: 'blackout' | 'bell_alarm' | 'comms' | null;
+  repairTimer: number;
 }
 
 interface SmoothPeer {
@@ -555,13 +564,11 @@ export class SchoolWorldRenderer {
       this.snap.localRole === 'prankster' && !this.snap.inVentId
         ? findNearestTarget(x, y, this.snap.localPlayerId, livePlayers, allyExclude, killRangePx(this.snap.rules.killRange))
         : null;
-    const seerTarget =
-      this.snap.localRole === 'seer'
-        ? findNearestTarget(x, y, this.snap.localPlayerId, livePlayers, new Set(), 126)
-        : null;
     const nearestBody = findNearestBody(x, y, this.snap.bodies);
     const nearestVent =
-      this.snap.localRole === 'prankster' ? findNearestVent(x, y) : null;
+      this.snap.localRole === 'prankster' || this.snap.localRole === 'engineer'
+        ? findNearestVent(x, y)
+        : null;
     const nearestPanel = findNearestSabotagePanel(x, y, this.snap.sabotage);
     const nearBell = isNearEmergencyBell(x, y);
 
@@ -594,7 +601,6 @@ export class SchoolWorldRenderer {
       roomId: room.id,
       roomName: room.name,
       nearestKillTarget: killTarget,
-      nearestSeerTarget: seerTarget,
       nearestBody,
       nearestVentId: nearestVent?.id ?? null,
       nearestPanelSabotageId: nearestPanel?.sabotageId ?? null,
@@ -744,6 +750,13 @@ export class SchoolWorldRenderer {
           lastCheckX: p.x,
           lastCheckY: p.y,
           walkPhaseSeed: Math.random() * 6,
+          carryingTaskId: null,
+          activeTaskId: null,
+          taskStage: null,
+          ventCooldown: 12 + Math.random() * 14,
+          escapeAfterKill: false,
+          repairTargetSabotageId: null,
+          repairTimer: 0,
         };
         this.assignNextBotPath(bot);
         this.bots.set(p.id, bot);
@@ -755,23 +768,165 @@ export class SchoolWorldRenderer {
     }
   }
 
+  private spawnVentPuff(x: number, y: number) {
+    for (let i = 0; i < 6; i++) {
+      const ang = (Math.PI * 2 * i) / 6 + Math.random() * 0.4;
+      this.puffs.push({
+        x: x + Math.cos(ang) * 8,
+        y: y + Math.sin(ang) * 5,
+        vx: Math.cos(ang) * (18 + Math.random() * 14),
+        vy: Math.sin(ang) * (10 + Math.random() * 10) - 8,
+        life: 0,
+        maxLife: 0.45 + Math.random() * 0.25,
+        r: 5 + Math.random() * 4,
+      });
+    }
+  }
+
   private assignNextBotPath(bot: BotAgent) {
-    const candidates = SCHOOL_WAYPOINTS.filter((wp) => wp.roomId !== bot.targetRoomId);
-    const pool = candidates.length > 0 ? candidates : SCHOOL_WAYPOINTS;
-    const picked = pool[Math.floor(Math.random() * pool.length)];
-    const jitterX = (Math.random() - 0.5) * 32;
-    const jitterY = (Math.random() - 0.5) * 28;
-    const path = findPathAStar(
-      this.navGrid,
-      bot.kin.x,
-      bot.kin.y,
-      picked.x + jitterX,
-      picked.y + jitterY
-    );
+    const role = this.snap.roles?.[bot.id] ?? 'student';
+    const isCrew = role !== 'prankster';
+    let destX = 0;
+    let destY = 0;
+    let destRoomId = '';
+    bot.repairTargetSabotageId = null;
+
+    // 1. Continue an active carry task delivery so CPUs visibly transport items across the campus!
+    if (isCrew && bot.taskStage === 'pickup' && bot.activeTaskId) {
+      const def = getTaskById(bot.activeTaskId);
+      const tgt = def?.targetZones?.[0];
+      if (def && tgt) {
+        bot.carryingTaskId = def.id;
+        bot.taskStage = 'deliver';
+        destX = tgt.x;
+        destY = tgt.y;
+        destRoomId = tgt.roomId;
+      } else {
+        bot.carryingTaskId = null;
+        bot.activeTaskId = null;
+        bot.taskStage = null;
+      }
+    } else if (isCrew && bot.taskStage === 'deliver') {
+      bot.carryingTaskId = null;
+      bot.activeTaskId = null;
+      bot.taskStage = null;
+    }
+
+    // 2. Active sabotage: crew bots occasionally rally to repair panel
+    if (
+      !destRoomId &&
+      isCrew &&
+      this.snap.isSolo &&
+      this.snap.sabotage &&
+      this.snap.sabotage.id !== 'door_lock' &&
+      Math.random() < (role === 'engineer' ? 0.65 : 0.35)
+    ) {
+      const panels = SABOTAGE_PANELS.filter((pn) => pn.sabotageId === this.snap.sabotage!.id);
+      if (panels.length > 0) {
+        const panel = panels[Math.floor(Math.random() * panels.length)];
+        destX = panel.x;
+        destY = panel.y;
+        destRoomId = getRoomAt(panel.x, panel.y).id;
+        bot.repairTargetSabotageId = panel.sabotageId;
+      }
+    }
+
+    // 3. Prankster escape via vent or distant room right after placing a trap
+    if (!destRoomId && role === 'prankster' && bot.escapeAfterKill) {
+      bot.escapeAfterKill = false;
+      const nearVent = findNearestVent(bot.kin.x, bot.kin.y, 260);
+      if (nearVent) {
+        const linked = getLinkedVents(nearVent.id);
+        if (linked.length > 0) {
+          const exit = linked[Math.floor(Math.random() * linked.length)];
+          this.spawnVentPuff(bot.kin.x, bot.kin.y);
+          bot.kin.x = exit.x;
+          bot.kin.y = exit.y;
+          this.spawnVentPuff(exit.x, exit.y);
+          bot.ventCooldown = 14 + Math.random() * 10;
+        }
+      }
+    }
+
+    // 4. Engineer bots occasionally take a school vent shortcut when cooldown is ready
+    if (
+      !destRoomId &&
+      role === 'engineer' &&
+      this.snap.isSolo &&
+      bot.ventCooldown <= 0 &&
+      Math.random() < 0.35
+    ) {
+      const nearVent = findNearestVent(bot.kin.x, bot.kin.y, 190);
+      if (nearVent) {
+        const linked = getLinkedVents(nearVent.id);
+        if (linked.length > 0) {
+          const exit = linked[Math.floor(Math.random() * linked.length)];
+          this.spawnVentPuff(bot.kin.x, bot.kin.y);
+          bot.kin.x = exit.x;
+          bot.kin.y = exit.y;
+          this.spawnVentPuff(exit.x, exit.y);
+          bot.ventCooldown = 20 + Math.random() * 14;
+        }
+      }
+    }
+
+    // 5. Newspaper bots patrol toward rooms with active players to gather real photographic evidence
+    if (!destRoomId && role === 'newspaper' && Math.random() < 0.6) {
+      const others = this.snap.players.filter((p) => p.alive && p.id !== bot.id);
+      if (others.length > 0) {
+        const focus = others[Math.floor(Math.random() * others.length)];
+        const pos = this.getLivePlayerPosition(focus);
+        destX = pos.x + (Math.random() - 0.5) * 64;
+        destY = pos.y + (Math.random() - 0.5) * 48;
+        destRoomId = getRoomAt(pos.x, pos.y).id;
+      }
+    }
+
+    // 6. Prankster bots sometimes stalk isolated crew targets
+    if (!destRoomId && role === 'prankster' && this.snap.isSolo && Math.random() < 0.58) {
+      const targets = this.snap.players.filter(
+        (p) => p.alive && p.id !== bot.id && this.snap.roles?.[p.id] !== 'prankster'
+      );
+      if (targets.length > 0) {
+        const tgt = targets[Math.floor(Math.random() * targets.length)];
+        const pos = this.getLivePlayerPosition(tgt);
+        destX = pos.x + (Math.random() - 0.5) * 40;
+        destY = pos.y + (Math.random() - 0.5) * 40;
+        destRoomId = getRoomAt(pos.x, pos.y).id;
+      }
+    }
+
+    // 7. Crew bots head to real implemented tasks (including carry pickups!)
+    if (!destRoomId && isCrew && Math.random() < 0.72) {
+      const eligible = getEligibleTasksForMap(this.snap.rules.mapId);
+      if (eligible.length > 0) {
+        const taskDef = eligible[Math.floor(Math.random() * eligible.length)];
+        const zone = taskDef.startZones[0];
+        if (zone) {
+          destX = zone.x;
+          destY = zone.y;
+          destRoomId = zone.roomId;
+          bot.activeTaskId = taskDef.id;
+          bot.taskStage = taskDef.isCarry ? 'pickup' : 'main';
+        }
+      }
+    }
+
+    // 8. Fallback: pick a distinct school waypoint
+    if (!destRoomId) {
+      const candidates = SCHOOL_WAYPOINTS.filter((wp) => wp.roomId !== bot.targetRoomId);
+      const pool = candidates.length > 0 ? candidates : SCHOOL_WAYPOINTS;
+      const picked = pool[Math.floor(Math.random() * pool.length)];
+      destX = picked.x + (Math.random() - 0.5) * 32;
+      destY = picked.y + (Math.random() - 0.5) * 28;
+      destRoomId = picked.roomId;
+    }
+
+    const path = findPathAStar(this.navGrid, bot.kin.x, bot.kin.y, destX, destY);
     if (path.length > 0) {
       bot.path = path;
       bot.pathIdx = 0;
-      bot.targetRoomId = picked.roomId;
+      bot.targetRoomId = destRoomId;
     } else {
       bot.waitTimer = 0.8 + Math.random() * 1.0;
     }
@@ -903,8 +1058,24 @@ export class SchoolWorldRenderer {
       const pState = playerById.get(bot.id);
       if (!pState || !pState.alive) continue;
 
+      if (bot.ventCooldown > 0) bot.ventCooldown = Math.max(0, bot.ventCooldown - dt);
+
       if (bot.waitTimer > 0) {
         bot.waitTimer -= dt;
+        // Finish repairing a sabotage panel if a crew bot waited at it
+        if (
+          bot.repairTargetSabotageId &&
+          this.snap.isSolo &&
+          this.snap.sabotage?.id === bot.repairTargetSabotageId
+        ) {
+          bot.repairTimer += dt;
+          if (bot.repairTimer >= 2.2) {
+            const fixedId = bot.repairTargetSabotageId;
+            bot.repairTargetSabotageId = null;
+            bot.repairTimer = 0;
+            this.callbacks.onBotRepair?.(bot.id, fixedId);
+          }
+        }
         bot.kin = stepMovement(
           bot.kin,
           { x: 0, y: 0 },
@@ -914,13 +1085,15 @@ export class SchoolWorldRenderer {
           BASE_MOVE_SPEED * bot.speedMul * diffMult
         );
         if (bot.waitTimer <= 0) {
+          bot.repairTimer = 0;
           this.assignNextBotPath(bot);
         }
       } else if (bot.pathIdx >= bot.path.length) {
-        bot.waitTimer =
-          bot.behavior === 'task_rush'
-            ? 1.2 + Math.random() * 1.8
-            : 2.0 + Math.random() * 2.8;
+        bot.waitTimer = bot.repairTargetSabotageId
+          ? 2.8
+          : bot.behavior === 'task_rush'
+          ? 1.2 + Math.random() * 1.8
+          : 2.0 + Math.random() * 2.8;
       } else {
         const target = bot.path[bot.pathIdx];
         const dx = target.x - bot.kin.x;
@@ -1007,7 +1180,7 @@ export class SchoolWorldRenderer {
         }
       }
 
-      // 2. Prankster bot opportunistically issues "反省文100枚" to an isolated target.
+      // 2. Prankster bot opportunistically sets a prank trap on an isolated target and escapes!
       if (role === 'prankster') {
         const curCd = this.botKillTimers.get(bot.id) ?? this.snap.rules.killCooldownSec + 4;
         if (curCd > 0) {
@@ -1022,7 +1195,7 @@ export class SchoolWorldRenderer {
             const opos = this.getLivePlayerPosition(other);
             const d = Math.hypot(opos.x - bot.kin.x, opos.y - bot.kin.y);
             if (d <= kRange) {
-              // Avoid blatantly killing right in front of a crowd
+              // Avoid blatantly springing a trap right in front of a crowd
               let witnesses = 0;
               for (const w of this.snap.players) {
                 if (!w.alive || w.id === bot.id || w.id === other.id) continue;
@@ -1038,6 +1211,8 @@ export class SchoolWorldRenderer {
           }
           if (candidate) {
             this.botKillTimers.set(bot.id, this.snap.rules.killCooldownSec + 3 + Math.random() * 6);
+            bot.escapeAfterKill = true;
+            bot.waitTimer = 0.05;
             const room = getRoomAt(candidatePos.x, candidatePos.y);
             this.callbacks.onBotKill?.(
               bot.id,
@@ -1055,10 +1230,10 @@ export class SchoolWorldRenderer {
         if (!this.snap.sabotage && this.elapsed > 18) {
           this.botSabotageTimer -= dt;
           if (this.botSabotageTimer <= 0) {
-            this.botSabotageTimer = 32 + Math.random() * 18;
+            this.botSabotageTimer = 28 + Math.random() * 18;
             const roll = Math.random();
             const sabId: SabotageId =
-              roll < 0.42 ? 'blackout' : roll < 0.72 ? 'comms' : 'bell_alarm';
+              roll < 0.36 ? 'blackout' : roll < 0.62 ? 'comms' : roll < 0.84 ? 'bell_alarm' : 'door_lock';
             this.callbacks.onBotSabotage?.(sabId);
           }
         }
@@ -1502,22 +1677,27 @@ export class SchoolWorldRenderer {
     povX?: number,
     povY?: number
   ) {
-    const isPrankster = (roleOverride ?? this.snap.localRole) === 'prankster';
+    const canUseVent =
+      (roleOverride ?? this.snap.localRole) === 'prankster' ||
+      (roleOverride ?? this.snap.localRole) === 'engineer';
     const refX = povX ?? this.localKin.x;
     const refY = povY ?? this.localKin.y;
     for (const v of SCHOOL_VENTS) {
       const d = Math.hypot(v.x - refX, v.y - refY);
-      const highlight = isPrankster && d <= 86;
+      const highlight = canUseVent && d <= 86;
       const isOccupied = !roleOverride && this.snap.inVentId === v.id;
 
       ctx.save();
       if (highlight || isOccupied) {
         const pulse = 0.45 + Math.sin(this.elapsed * 6) * 0.25;
-        ctx.fillStyle = `rgba(212, 101, 90, ${pulse * 0.35})`;
+        const isEng = (roleOverride ?? this.snap.localRole) === 'engineer';
+        ctx.fillStyle = isEng
+          ? `rgba(217, 155, 67, ${pulse * 0.35})`
+          : `rgba(212, 101, 90, ${pulse * 0.35})`;
         ctx.beginPath();
         ctx.arc(v.x, v.y, 34, 0, Math.PI * 2);
         ctx.fill();
-        ctx.strokeStyle = '#E37D72';
+        ctx.strokeStyle = isEng ? '#F5CF87' : '#E37D72';
         ctx.lineWidth = 2.5;
         ctx.stroke();
       }
@@ -1831,15 +2011,11 @@ export class SchoolWorldRenderer {
     const ctxHints = custom ? null : this.getActionContext();
     const showHighlight = custom ? custom.showHighlightRing : true;
     const highlightTargetId =
-      showHighlight && ctxHints
-        ? povRole === 'prankster'
-          ? ctxHints.nearestKillTarget?.id
-          : povRole === 'seer'
-          ? ctxHints.nearestSeerTarget?.id
-          : null
+      showHighlight && ctxHints && povRole === 'prankster'
+        ? ctxHints.nearestKillTarget?.id ?? null
         : null;
 
-    // ── Reflection-sheet 100-page evidence clue bodies ("反省文100枚") ──
+    // ── Prank-trap evidence markers ("イタズラ・トラップ現場") ──
     for (const body of this.snap.bodies) {
       if (body.reported) continue;
       if (body.x < minX || body.x > maxX || body.y < minY || body.y > maxY) continue;
@@ -1926,9 +2102,11 @@ export class SchoolWorldRenderer {
           if (isGhostDraw) {
             ctx.globalAlpha = 0.52;
           }
+          const botCarryId = !isLocal && p.isBot ? this.bots.get(p.id)?.carryingTaskId : null;
+          const activeCarryId = p.carryingTaskId ?? botCarryId ?? null;
           const carryingVisual: CarryVisualId | null =
-            p.alive && p.carryingTaskId
-              ? getTaskById(p.carryingTaskId)?.carryVisual ?? 'box'
+            p.alive && activeCarryId
+              ? getTaskById(activeCarryId)?.carryVisual ?? 'box'
               : null;
           drawStudentCharacter(ctx, drawX, drawY - (isGhostDraw ? 10 + Math.sin(this.elapsed * 3.5 + i) * 4 : 0), {
             appearance: p.appearance,
@@ -1973,31 +2151,41 @@ export class SchoolWorldRenderer {
       ctx.stroke();
     }
 
-    // Scattered white reflection sheets ("反省文100枚")
-    const papers = [
-      { dx: -24, dy: -6, r: -0.3 },
-      { dx: 22, dy: -4, r: 0.42 },
-      { dx: -16, dy: 12, r: 0.2 },
-      { dx: 18, dy: 11, r: -0.18 },
-      { dx: 2, dy: 14, r: 0.08 },
+    // Chalk-dust puff splash on floor
+    ctx.fillStyle = 'rgba(245, 240, 228, 0.72)';
+    ctx.beginPath();
+    ctx.ellipse(x, y + 6, 30, 15, -0.08, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Playful colorful prank confetti dots
+    const confetti = [
+      { dx: -24, dy: -6, r: 3.2, c: '#F5CE52' },
+      { dx: 23, dy: -4, r: 2.8, c: '#D4655A' },
+      { dx: -16, dy: 13, r: 2.9, c: '#6BA38D' },
+      { dx: 18, dy: 11, r: 3.1, c: '#5B82A6' },
+      { dx: 3, dy: 16, r: 2.5, c: '#F5CE52' },
+      { dx: -8, dy: -11, r: 2.6, c: '#D4655A' },
     ];
-    for (const pp of papers) {
-      ctx.save();
-      ctx.translate(x + pp.dx, y + pp.dy);
-      ctx.rotate(pp.r);
-      ctx.fillStyle = '#F7F2E7';
-      ctx.strokeStyle = '#9D9385';
-      ctx.lineWidth = 1;
-      ctx.fillRect(-8, -10, 16, 20);
-      ctx.strokeRect(-8, -10, 16, 20);
-      ctx.fillStyle = 'rgba(40, 40, 48, 0.35)';
-      ctx.fillRect(-5, -6, 10, 2);
-      ctx.fillRect(-5, -2, 8, 1.5);
-      ctx.fillRect(-5, 2, 10, 1.5);
-      ctx.restore();
+    for (const cf of confetti) {
+      ctx.fillStyle = cf.c;
+      ctx.beginPath();
+      ctx.arc(x + cf.dx, y + cf.dy, cf.r, 0, Math.PI * 2);
+      ctx.fill();
     }
 
-    // Cute tiny seated/slumped silhouette in victim's color
+    // Crossed yellow/black caution prank ribbon
+    ctx.save();
+    ctx.translate(x, y + 6);
+    ctx.rotate(-0.22);
+    ctx.fillStyle = '#F5CE52';
+    ctx.fillRect(-26, -3.5, 52, 7);
+    ctx.fillStyle = '#2B2B34';
+    for (let sx = -22; sx <= 18; sx += 10) {
+      ctx.fillRect(sx, -3.5, 4, 7);
+    }
+    ctx.restore();
+
+    // Cute slumped silhouette in victim's color
     ctx.fillStyle = body.victimColor;
     ctx.beginPath();
     ctx.ellipse(x, y + 2, 18, 12, 0, 0, Math.PI * 2);
@@ -2006,20 +2194,19 @@ export class SchoolWorldRenderer {
     ctx.lineWidth = 2;
     ctx.stroke();
 
-    // Thick stack labeled "反省文 100枚"
+    // Overturned chalkboard-eraser prank pop sign ("トラップ！")
     ctx.fillStyle = '#FFFDF7';
     ctx.strokeStyle = '#D4655A';
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.roundRect(x - 16, y - 20, 32, 22, 3);
+    ctx.roundRect(x - 20, y - 22, 40, 20, 4);
     ctx.fill();
     ctx.stroke();
     ctx.fillStyle = '#C44536';
-    ctx.font = 'bold 8px sans-serif';
+    ctx.font = 'bold 8.5px sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('反省文', x, y - 13);
-    ctx.fillText('100枚', x, y - 5);
+    ctx.fillText('トラップ!', x, y - 12);
 
     // Floating victim name tag
     ctx.fillStyle = 'rgba(20, 24, 34, 0.72)';

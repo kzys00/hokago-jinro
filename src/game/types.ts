@@ -1,6 +1,6 @@
 export type AppScreen = 'title' | 'lobby' | 'playing' | 'meeting' | 'gameover';
 
-export type RoleId = 'student' | 'prankster' | 'newspaper' | 'seer';
+export type RoleId = 'student' | 'prankster' | 'newspaper' | 'engineer' | 'scientist';
 
 export type KillRangeId = 'short' | 'normal' | 'long';
 
@@ -111,8 +111,10 @@ export interface LobbyRules {
   pranksterCount: number;
   /** 3. 新聞部人数: 0〜2人 */
   newspaperCount: number;
-  /** 3. 占い師人数: 0〜2人 */
-  seerCount: number;
+  /** 3. 整備委員（ベント使用可）人数: 0〜2人 */
+  engineerCount: number;
+  /** 3. 保健委員（バイタル確認可）人数: 0〜2人 */
+  scientistCount: number;
   /** マップ選択 (m1..m7) */
   mapId: MapId;
   /** 4a. 共通タスク数: 0〜3個（全員に同一ID配布） */
@@ -121,7 +123,7 @@ export interface LobbyRules {
   individualTaskCount: number;
   /** 4. 個人あたり合計タスク数（互換用: commonTaskCount + individualTaskCount） */
   taskCount: number;
-  /** 5. キルクールダウン（反省文CD）: 10〜45秒 */
+  /** 5. キルクールダウン（イタズラCD）: 10〜45秒 */
   killCooldownSec: number;
   /** 6. キル射程: 短 / 普通 / 長 */
   killRange: KillRangeId;
@@ -234,13 +236,11 @@ export interface PhotoEvidence extends PhotoMeta {
   dataUrl: string;
 }
 
-export interface SeerCheckResult {
-  targetId: string;
-  targetName: string;
-  targetColor: string;
-  isPrankster: boolean;
-  roomName: string;
-  timestamp: number;
+export interface VitalsEntry {
+  id: string;
+  name: string;
+  color: string;
+  status: 'ok' | 'trapped' | 'absent';
 }
 
 export interface MeetingState {

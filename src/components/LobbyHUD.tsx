@@ -347,7 +347,7 @@ export const LobbyHUD: React.FC<Props> = ({
                   黒板ルール設定
                 </h2>
                 <div className="text-[11px] text-[#f1efea]/70 mt-0.5">
-                  常時リアルタイム制（文化祭ルール）· 脱落＝反省文100枚 · 一般生徒は自動調整（{Math.max(0, validation.studentCount)}人）
+                  常時リアルタイム制（文化祭ルール）· 脱落＝イタズラ（トラップ） · 一般生徒は自動調整（{Math.max(0, validation.studentCount)}人）
                 </div>
               </div>
               <button
@@ -390,12 +390,22 @@ export const LobbyHUD: React.FC<Props> = ({
                   onInc={() => patchRules({ newspaperCount: rules.newspaperCount + 1 })}
                 />
                 <StepperRow
-                  label="3. 占い師"
-                  valueText={`${rules.seerCount}人`}
-                  decDisabled={rules.seerCount <= 0}
-                  incDisabled={rules.seerCount >= maxSpec}
-                  onDec={() => patchRules({ seerCount: rules.seerCount - 1 })}
-                  onInc={() => patchRules({ seerCount: rules.seerCount + 1 })}
+                  label="3. 整備委員"
+                  hint="抜け道可"
+                  valueText={`${rules.engineerCount}人`}
+                  decDisabled={rules.engineerCount <= 0}
+                  incDisabled={rules.engineerCount >= maxSpec}
+                  onDec={() => patchRules({ engineerCount: rules.engineerCount - 1 })}
+                  onInc={() => patchRules({ engineerCount: rules.engineerCount + 1 })}
+                />
+                <StepperRow
+                  label="3. 保健委員"
+                  hint="バイタル"
+                  valueText={`${rules.scientistCount}人`}
+                  decDisabled={rules.scientistCount <= 0}
+                  incDisabled={rules.scientistCount >= maxSpec}
+                  onDec={() => patchRules({ scientistCount: rules.scientistCount - 1 })}
+                  onInc={() => patchRules({ scientistCount: rules.scientistCount + 1 })}
                 />
                 <div className="flex items-center justify-between gap-2 py-1.5 border-b border-[#f1efea]/10">
                   <span className="text-[13px] text-[#f1efea]/90">校舎マップ</span>
@@ -437,7 +447,7 @@ export const LobbyHUD: React.FC<Props> = ({
                   onInc={() => patchRules({ individualTaskCount: rules.individualTaskCount + 1 })}
                 />
                 <StepperRow
-                  label="5. 反省文CD"
+                  label="5. イタズラCD"
                   valueText={`${rules.killCooldownSec}秒`}
                   decDisabled={rules.killCooldownSec <= 10}
                   incDisabled={rules.killCooldownSec >= 45}

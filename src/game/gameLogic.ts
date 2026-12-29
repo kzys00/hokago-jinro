@@ -23,14 +23,15 @@ export const REPORT_RANGE_PX = 128;
 export const EMERGENCY_RANGE_PX = 136;
 export const VENT_RANGE_PX = 84;
 export const REPAIR_RANGE_PX = 96;
-export const SEER_RANGE_PX = 118;
 export const PHOTO_RANGE_PX = 310;
 
 export const SABOTAGE_COOLDOWN_SEC = 22;
 export const BELL_ALARM_DURATION_SEC = 40;
 export const DOOR_LOCK_DURATION_SEC = 10;
 export const PHOTO_COOLDOWN_SEC = 14;
-export const SEER_COOLDOWN_SEC = 16;
+export const ENGINEER_VENT_COOLDOWN_SEC = 18;
+export const ENGINEER_VENT_MAX_SEC = 12;
+export const SCIENTIST_VITALS_MAX_SEC = 15;
 
 export function killRangePx(range: KillRangeId): number {
   if (range === 'short') return 78;
@@ -178,8 +179,10 @@ export function tallyVotes(
       ? 'イタズラ屋'
       : role === 'newspaper'
       ? '新聞部'
-      : role === 'seer'
-      ? '占い師'
+      : role === 'engineer'
+      ? '整備委員'
+      : role === 'scientist'
+      ? '保健委員'
       : '一般生徒';
 
   const summary = confirmEjects
@@ -356,7 +359,7 @@ export function generateBotMeetingRemark(
         : `${victim}さん、さっきまで元気だったのに…`,
     ],
     元気: [
-      `えっ、${room}で反省文100枚！？誰の仕業だ〜！`,
+      `えっ、${room}でイタズラのトラップ！？誰の仕業だ〜！`,
       `怪しい人いたらすぐ教えて！`,
       isPrankster ? `俺はずっと反対側走ってたぞ！` : `うーん、まだ確証ないなぁ。`,
     ],

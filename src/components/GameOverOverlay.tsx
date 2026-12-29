@@ -79,8 +79,10 @@ export const GameOverOverlay: React.FC<Props> = ({
                   ? 'border-[#d4655a]/50 bg-[#d4655a]/16 text-[#f39e95]'
                   : role === 'newspaper'
                   ? 'border-[#5b82a6]/50 bg-[#5b82a6]/16 text-[#87b5df]'
-                  : role === 'seer'
-                  ? 'border-[#8e739b]/50 bg-[#8e739b]/16 text-[#c9a9db]'
+                  : role === 'engineer'
+                  ? 'border-[#d99b43]/50 bg-[#d99b43]/16 text-[#f5cf87]'
+                  : role === 'scientist'
+                  ? 'border-[#4ea59e]/50 bg-[#4ea59e]/16 text-[#8ee0d9]'
                   : 'border-[#6ba38d]/45 bg-[#6ba38d]/14 text-[#89c4ab]';
 
               return (

@@ -1,6 +1,5 @@
 import {
   mountCircuitWireEngine,
-  mountScrubEraseEngine,
   TaskMountFn,
 } from './taskEngines';
 import {
@@ -10,6 +9,13 @@ import {
   mountIdCardSwipeTask,
   mountSchoolWiresTask,
 } from './commonTasksC1';
+import {
+  mountChalkCleanTask,
+  mountClockBatteryTask,
+  mountLockerTetrisTask,
+  mountTrashChuteTask,
+  mountWindowLatchTask,
+} from './commonTasksC2';
 import {
   CarryVisualId,
   MapId,
@@ -50,7 +56,7 @@ export const ALL_MAP_IDS: MapId[] = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7'];
 
 /**
  * 実装済みタスク登録表。
- * 共通タスク Batch C-1（1〜5 / 15）＋基盤接続タスクを収録。
+ * 共通タスク Batch C-1（1〜5 / 15）＋ Batch C-2（6〜10 / 15）＋基盤接続タスクを収録。
  */
 export const TASK_REGISTRY: TaskDefinition[] = [
   // ── Batch C-1 (1–5 / 15) ──
@@ -205,30 +211,123 @@ export const TASK_REGISTRY: TaskDefinition[] = [
     implemented: true,
     mount: mountSchoolWiresTask,
   },
-  // ── 既存基盤接続タスク ──
+  // ── Batch C-2 (6–10 / 15) ──
   {
-    id: 'common_chalkboard_wipe',
-    title: '黒板の落書き消し',
-    shortLabel: '黒板消し',
+    id: 'cmn_trash',
+    title: 'ゴミシュート排出',
+    shortLabel: 'ゴミ排出',
     scope: 'common',
     isCarry: false,
     startZones: [
       {
-        id: 'zone_2a_board',
-        roomId: 'class_2a',
-        roomName: '2年A組',
-        label: '2-A 黒板前',
-        x: 520,
-        y: 236,
-        radius: 86,
+        id: 'zone_caf_trash',
+        roomId: 'cafeteria',
+        roomName: '配膳室',
+        label: '配膳室 ゴミシュート',
+        x: 2400,
+        y: 1740,
+        radius: 92,
       },
     ],
-    engineTags: ['scrubErase'],
+    engineTags: ['tiltPhysics', 'balanceHold'],
     difficulty: 1,
-    estimatedSec: 8,
+    estimatedSec: 12,
     implemented: true,
-    mount: mountScrubEraseEngine,
+    mount: mountTrashChuteTask,
   },
+  {
+    id: 'cmn_chalk',
+    title: '多段階黒板消し＆粉受け清掃',
+    shortLabel: '黒板清掃',
+    scope: 'common',
+    isCarry: false,
+    startZones: [
+      {
+        id: 'zone_2b_board',
+        roomId: 'class_2b',
+        roomName: '2年B組',
+        label: '2-B 黒板',
+        x: 2510,
+        y: 236,
+        radius: 92,
+      },
+    ],
+    engineTags: ['scrubErase', 'dragSnap'],
+    difficulty: 2,
+    estimatedSec: 16,
+    implemented: true,
+    mount: mountChalkCleanTask,
+  },
+  {
+    id: 'cmn_window',
+    title: '引き違い窓密着＆クレセント錠',
+    shortLabel: '窓施錠',
+    scope: 'common',
+    isCarry: false,
+    startZones: [
+      {
+        id: 'zone_lib_window',
+        roomId: 'library',
+        roomName: '図書室',
+        label: '図書室 窓際',
+        x: 540,
+        y: 1152,
+        radius: 92,
+      },
+    ],
+    engineTags: ['dragSnap', 'precisionDial'],
+    difficulty: 2,
+    estimatedSec: 14,
+    implemented: true,
+    mount: mountWindowLatchTask,
+  },
+  {
+    id: 'cmn_locker',
+    title: 'ロッカー用具テトリス収納',
+    shortLabel: 'ロッカー収納',
+    scope: 'common',
+    isCarry: false,
+    startZones: [
+      {
+        id: 'zone_2b_locker',
+        roomId: 'class_2b',
+        roomName: '2年B組',
+        label: '2-B 用具ロッカー',
+        x: 2510,
+        y: 468,
+        radius: 92,
+      },
+    ],
+    engineTags: ['orderPuzzle', 'dragSnap'],
+    difficulty: 2,
+    estimatedSec: 18,
+    implemented: true,
+    mount: mountLockerTetrisTask,
+  },
+  {
+    id: 'cmn_clock',
+    title: '壁時計の電池交換＆時刻合わせ',
+    shortLabel: '時計調整',
+    scope: 'common',
+    isCarry: false,
+    startZones: [
+      {
+        id: 'zone_cy_clock',
+        roomId: 'courtyard',
+        roomName: '中庭',
+        label: '中庭 大時計裏',
+        x: 1220,
+        y: 960,
+        radius: 92,
+      },
+    ],
+    engineTags: ['precisionDial', 'orderPuzzle'],
+    difficulty: 3,
+    estimatedSec: 22,
+    implemented: true,
+    mount: mountClockBatteryTask,
+  },
+  // ── 既存基盤接続タスク ──
   {
     id: 'm1_broadcast_wire',
     title: '放送卓の配線修理',
@@ -263,11 +362,11 @@ const COMMON_BLUEPRINT_SLOTS: Array<Omit<TaskBlueprintSlot, 'scope' | 'implement
   { id: 'cmn_carry_broom', title: '掃除用具＆バケツ運搬', isCarry: true, engineTags: ['timingStop', 'scrubErase'] },
   { id: 'cmn_idcard', title: '生徒証スワイプ', isCarry: false, engineTags: ['timingStop'] },
   { id: 'cmn_wires', title: '分電盤・配電ワイヤーつなぎ', isCarry: false, engineTags: ['circuitWire'] },
-  { id: 'common_book_return', title: '図書カードの仕分け', isCarry: false, engineTags: ['ruleSort'] },
-  { id: 'common_journal_order', title: '日誌の並び替え', isCarry: false, engineTags: ['orderPuzzle'] },
-  { id: 'common_locker_code', title: '備品庫の番号解除', isCarry: false, engineTags: ['codeDecode'] },
-  { id: 'common_bell_timing', title: '予鈴スイッチ調整', isCarry: false, engineTags: ['timingStop'] },
-  { id: 'common_chalkboard_wipe', title: '黒板の落書き消し', isCarry: false, engineTags: ['scrubErase'] },
+  { id: 'cmn_trash', title: 'ゴミシュート排出', isCarry: false, engineTags: ['tiltPhysics', 'balanceHold'] },
+  { id: 'cmn_chalk', title: '多段階黒板消し＆粉受け清掃', isCarry: false, engineTags: ['scrubErase', 'dragSnap'] },
+  { id: 'cmn_window', title: '引き違い窓密着＆クレセント錠', isCarry: false, engineTags: ['dragSnap', 'precisionDial'] },
+  { id: 'cmn_locker', title: 'ロッカー用具テトリス収納', isCarry: false, engineTags: ['orderPuzzle', 'dragSnap'] },
+  { id: 'cmn_clock', title: '壁時計の電池交換＆時刻合わせ', isCarry: false, engineTags: ['precisionDial', 'orderPuzzle'] },
   { id: 'common_chalk_box_carry', title: 'チョーク箱の補充', isCarry: true, engineTags: ['dragSnap'] },
   { id: 'common_tray_balance', title: '給食トレイの配膳', isCarry: true, engineTags: ['balanceHold'] },
   { id: 'common_chime_memory', title: '校歌メロディ確認', isCarry: false, engineTags: ['sequenceMemory'] },

@@ -249,7 +249,7 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
                     style={{ backgroundColor: s.color }}
                   />
                   {s.name}
-                  {s.isBody && <span className="text-[#B8453B]">(反省文)</span>}
+                  {s.isBody && <span className="text-[#B8453B]">(トラップ)</span>}
                 </span>
               ))
             )}

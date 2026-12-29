@@ -45,7 +45,8 @@ export function defaultRules(): LobbyRules {
     maxPlayers: 10,
     pranksterCount: 2,
     newspaperCount: 1,
-    seerCount: 1,
+    engineerCount: 1,
+    scientistCount: 1,
     mapId: 'm1',
     commonTaskCount: 1,
     individualTaskCount: 4,
@@ -120,8 +121,17 @@ export function sanitizeRules(input: LobbyRules): LobbyRules {
   const newspaperCount = Math.round(
     clamp(input.newspaperCount, 0, Math.min(capEach, remainingForSpecials))
   );
-  const seerCount = Math.round(
-    clamp(input.seerCount, 0, Math.min(capEach, Math.max(0, remainingForSpecials - newspaperCount)))
+  const rawEng = typeof input.engineerCount === 'number' ? input.engineerCount : 1;
+  const engineerCount = Math.round(
+    clamp(rawEng, 0, Math.min(capEach, Math.max(0, remainingForSpecials - newspaperCount)))
+  );
+  const rawSci = typeof input.scientistCount === 'number' ? input.scientistCount : 1;
+  const scientistCount = Math.round(
+    clamp(
+      rawSci,
+      0,
+      Math.min(capEach, Math.max(0, remainingForSpecials - newspaperCount - engineerCount))
+    )
   );
 
   const validMaps: MapId[] = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7'];
@@ -140,7 +150,8 @@ export function sanitizeRules(input: LobbyRules): LobbyRules {
     maxPlayers,
     pranksterCount,
     newspaperCount,
-    seerCount,
+    engineerCount,
+    scientistCount,
     mapId,
     commonTaskCount,
     individualTaskCount,
@@ -167,7 +178,7 @@ export interface RuleValidation {
 }
 
 export function validateRules(rules: LobbyRules): RuleValidation {
-  const specialTotal = rules.newspaperCount + rules.seerCount;
+  const specialTotal = rules.newspaperCount + rules.engineerCount + rules.scientistCount;
   const crewTotal = rules.maxPlayers - rules.pranksterCount;
   const studentCount = crewTotal - specialTotal;
 
@@ -211,7 +222,8 @@ export function cpuDifficultyLabel(diff: CpuDifficulty): string {
 export function roleDisplayName(role: RoleId): string {
   if (role === 'prankster') return 'イタズラ屋';
   if (role === 'newspaper') return '新聞部';
-  if (role === 'seer') return '占い師';
+  if (role === 'engineer') return '整備委員';
+  if (role === 'scientist') return '保健委員';
   return '一般生徒';
 }
 
@@ -247,7 +259,8 @@ export function assignRoles(
 
   take(rules.pranksterCount, 'prankster');
   take(rules.newspaperCount, 'newspaper');
-  take(rules.seerCount, 'seer');
+  take(rules.engineerCount, 'engineer');
+  take(rules.scientistCount, 'scientist');
   while (cursor < pool.length) {
     out[pool[cursor++]] = 'student';
   }

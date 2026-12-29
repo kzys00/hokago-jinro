@@ -135,7 +135,7 @@ class SchoolAudioEngine {
     osc.stop(now + 0.17);
   }
 
-  /** Heavy paper-stamp thud for issuing "反省文100枚". */
+  /** Heavy pop/thud SFX when triggering a prank trap. */
   public playKillStamp() {
     const ctx = this.ensureContext();
     if (!ctx) return;
@@ -256,7 +256,7 @@ class SchoolAudioEngine {
     src.start(now);
   }
 
-  /** Mystical harmonic shimmer for 占い師 inspection. */
+  /** Soft harmonic shimmer for scientist vitals scan. */
   public playSeerChime() {
     const ctx = this.ensureContext();
     if (!ctx) return;
@@ -551,6 +551,51 @@ class SchoolAudioEngine {
       osc.connect(filter).connect(gain).connect(ctx.destination);
       osc.start(now);
       osc.stop(now + 0.075);
+      return;
+    }
+
+    if (name === 'rumble') {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(58 + Math.random() * 14, now);
+      osc.frequency.linearRampToValueAtTime(42, now + 0.11);
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 180;
+      gain.gain.setValueAtTime(0.11 * this.volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+      osc.connect(filter).connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.125);
+      return;
+    }
+
+    if (name === 'click_lock') {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(920, now);
+      osc.frequency.exponentialRampToValueAtTime(340, now + 0.045);
+      gain.gain.setValueAtTime(0.12 * this.volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.06);
+      return;
+    }
+
+    if (name === 'rotate') {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(440 + (param % 4) * 55, now);
+      osc.frequency.exponentialRampToValueAtTime(660, now + 0.04);
+      gain.gain.setValueAtTime(0.065 * this.volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.055);
       return;
     }
 

@@ -252,7 +252,7 @@ export const TitleScreen: React.FC<Props> = ({
 
               {/* Marker underline scribble */}
               <div className="mt-10 font-hand text-xs text-[#5b82a6]">
-                → 反省文100枚の現場を通報せよ
+                → イタズラ（トラップ）の現場を通報せよ
               </div>
             </div>
 

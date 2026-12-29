@@ -42,7 +42,8 @@ test('defaultRules are valid and sanitizeRules enforces 4..20 player and role ca
     maxPlayers: 2,
     pranksterCount: 5,
     newspaperCount: 2,
-    seerCount: 2,
+    engineerCount: 2,
+    scientistCount: 2,
     taskCount: 1,
     killCooldownSec: 99,
     studentVision: 3.0,
@@ -56,7 +57,8 @@ test('defaultRules are valid and sanitizeRules enforces 4..20 player and role ca
   assert.equal(clampedSmall.maxPlayers, 4);
   assert.equal(clampedSmall.pranksterCount, maxPrankstersForPlayers(4));
   assert.equal(clampedSmall.newspaperCount, 0);
-  assert.equal(clampedSmall.seerCount, 0);
+  assert.equal(clampedSmall.engineerCount, 0);
+  assert.equal(clampedSmall.scientistCount, 0);
   assert.equal(clampedSmall.taskCount, clampedSmall.commonTaskCount + clampedSmall.individualTaskCount);
   assert.equal(clampedSmall.killCooldownSec, 45);
   assert.equal(clampedSmall.studentVision, 1.5);
@@ -70,22 +72,37 @@ test('defaultRules are valid and sanitizeRules enforces 4..20 player and role ca
   assert.equal(zeroDisc.discussionSec, 0);
   assert.equal(zeroDisc.votingSec, 180);
 
-  const big = sanitizeRules({ ...def, maxPlayers: 25, pranksterCount: 3, newspaperCount: 2, seerCount: 2 });
+  const big = sanitizeRules({
+    ...def,
+    maxPlayers: 25,
+    pranksterCount: 3,
+    newspaperCount: 2,
+    engineerCount: 2,
+    scientistCount: 2,
+  });
   assert.equal(big.maxPlayers, 20);
   assert.equal(big.pranksterCount, 3);
   assert.equal(validateRules(big).valid, true);
-  assert.equal(validateRules(big).studentCount, 13);
+  assert.equal(validateRules(big).studentCount, 11);
 });
 
 test('assignRoles produces exact role counts for 10 and 20 player rooms', () => {
-  const rules = sanitizeRules({ ...defaultRules(), maxPlayers: 10, pranksterCount: 2, newspaperCount: 1, seerCount: 1 });
+  const rules = sanitizeRules({
+    ...defaultRules(),
+    maxPlayers: 10,
+    pranksterCount: 2,
+    newspaperCount: 1,
+    engineerCount: 1,
+    scientistCount: 1,
+  });
   const ids = Array.from({ length: 10 }, (_, i) => `p_${i}`);
   const assigned = assignRoles(ids, rules);
   const count = (r: string) => Object.values(assigned).filter((x) => x === r).length;
   assert.equal(count('prankster'), 2);
   assert.equal(count('newspaper'), 1);
-  assert.equal(count('seer'), 1);
-  assert.equal(count('student'), 6);
+  assert.equal(count('engineer'), 1);
+  assert.equal(count('scientist'), 1);
+  assert.equal(count('student'), 5);
 });
 
 test('CPU_PERSONALITIES has 19 unique names and IDs with full appearances', () => {

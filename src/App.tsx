@@ -23,9 +23,11 @@ import { PeerNetwork } from './game/network';
 import { schoolAudio } from './game/audio';
 import { loadSavedAppearance, saveAppearance } from './game/appearance';
 import {
+  ENGINEER_VENT_COOLDOWN_SEC,
+  ENGINEER_VENT_MAX_SEC,
   PHOTO_COOLDOWN_SEC,
   SABOTAGE_COOLDOWN_SEC,
-  SEER_COOLDOWN_SEC,
+  SCIENTIST_VITALS_MAX_SEC,
   areAllLivingVotersDone,
   canAcceptMeetingVote,
   chooseBotVote,
@@ -43,6 +45,7 @@ import {
   assignRoles,
   defaultRules,
   loadSavedRules,
+  roleDisplayName,
   sanitizeRules,
   saveRules,
   validateRules,
@@ -66,7 +69,7 @@ import {
   PublicSyncState,
   RoleId,
   SabotageId,
-  SeerCheckResult,
+  VitalsEntry,
 } from './game/types';
 
 function makeMessageId(): string {
@@ -222,10 +225,8 @@ const EMPTY_ACTION_STATE: PlayingActionState = {
   canPhoto: false,
   photoCharges: 2,
   photoCooldown: 0,
-  canSeer: false,
-  seerTargetName: null,
-  seerCharges: 2,
-  seerCooldown: 0,
+  ventCooldown: 0,
+  ventDwellLeft: null,
   commsActive: false,
 };
 
@@ -264,15 +265,16 @@ export function App() {
   const [sabotageCooldown, setSabotageCooldown] = useState(0);
   const [photoCharges, setPhotoCharges] = useState(3);
   const [photoCooldown, setPhotoCooldown] = useState(0);
-  const [seerCharges, setSeerCharges] = useState(2);
-  const [seerCooldown, setSeerCooldown] = useState(0);
+  const [ventCooldown, setVentCooldown] = useState(0);
+  const [ventDwellLeft, setVentDwellLeft] = useState<number | null>(null);
+  const [vitalsOpen, setVitalsOpen] = useState(false);
+  const [vitalsBattery, setVitalsBattery] = useState(SCIENTIST_VITALS_MAX_SEC);
   const [photos, setPhotos] = useState<PhotoEvidence[]>([]);
   const [photoStore, setPhotoStore] = useState<Record<string, PhotoEvidence>>({});
   const [photoToast, setPhotoToast] = useState<PhotoEvidence | null>(null);
   const [cameraRollOpen, setCameraRollOpen] = useState(false);
   const [lightboxPhoto, setLightboxPhoto] = useState<PhotoEvidence | null>(null);
   const [meetingTickNow, setMeetingTickNow] = useState(() => Date.now());
-  const [seerResults, setSeerResults] = useState<SeerCheckResult[]>([]);
   const [myTasks, setMyTasks] = useState<PlayerTaskProgress[]>([]);
   const [activeTaskModal, setActiveTaskModal] = useState<{
     taskId: string;
@@ -308,8 +310,10 @@ export function App() {
   const sabotageCdRef = useRef(sabotageCooldown);
   const photoChargesRef = useRef(photoCharges);
   const photoCdRef = useRef(photoCooldown);
-  const seerChargesRef = useRef(seerCharges);
-  const seerCdRef = useRef(seerCooldown);
+  const ventCdRef = useRef(ventCooldown);
+  const ventDwellRef = useRef<number | null>(ventDwellLeft);
+  const vitalsOpenRef = useRef(vitalsOpen);
+  const vitalsBatteryRef = useRef(vitalsBattery);
   const photosRef = useRef<PhotoEvidence[]>(photos);
   const photoStoreRef = useRef<Record<string, PhotoEvidence>>(photoStore);
   const photoCounterRef = useRef(0);
@@ -361,8 +365,10 @@ export function App() {
   useEffect(() => { sabotageCdRef.current = sabotageCooldown; }, [sabotageCooldown]);
   useEffect(() => { photoChargesRef.current = photoCharges; }, [photoCharges]);
   useEffect(() => { photoCdRef.current = photoCooldown; }, [photoCooldown]);
-  useEffect(() => { seerChargesRef.current = seerCharges; }, [seerCharges]);
-  useEffect(() => { seerCdRef.current = seerCooldown; }, [seerCooldown]);
+  useEffect(() => { ventCdRef.current = ventCooldown; }, [ventCooldown]);
+  useEffect(() => { ventDwellRef.current = ventDwellLeft; }, [ventDwellLeft]);
+  useEffect(() => { vitalsOpenRef.current = vitalsOpen; }, [vitalsOpen]);
+  useEffect(() => { vitalsBatteryRef.current = vitalsBattery; }, [vitalsBattery]);
   useEffect(() => { photosRef.current = photos; }, [photos]);
   useEffect(() => { photoStoreRef.current = photoStore; }, [photoStore]);
   useEffect(() => { cameraRollOpenRef.current = cameraRollOpen; }, [cameraRollOpen]);
@@ -688,7 +694,7 @@ export function App() {
           ...latest.chat,
           makeSystemMessage(
             reason === 'report'
-              ? `${caller.name} が ${reportedBody?.victimName ?? '生徒'} の反省文100枚を通報しました！`
+              ? `${caller.name} が ${reportedBody?.victimName ?? '生徒'} のイタズラ（トラップ）を通報しました！`
               : `${caller.name} が緊急会議を招集しました！`
           ),
         ].slice(-60),
@@ -1184,6 +1190,14 @@ export function App() {
             sabotage: createSabotageState(sabId, Date.now()),
           });
         },
+        onBotRepair: (botId, sabId) => {
+          const cur = syncRef.current;
+          if (cur.screen !== 'playing' || cur.sabotage?.id !== sabId) return;
+          const botName = cur.players.find((p) => p.id === botId)?.name ?? '仲間';
+          schoolAudio.playTap();
+          showToast(`${botName} が妨害設備を復旧しました！`);
+          commitAndBroadcast({ ...cur, sabotage: null });
+        },
         onBotPhoto: (photographerId, cap) => {
           const cur = syncRef.current;
           const bot = cur.players.find((p) => p.id === photographerId);
@@ -1557,8 +1571,10 @@ export function App() {
       setSabotageCooldown(10);
       setPhotoCharges(3);
       setPhotoCooldown(0);
-      setSeerCharges(2);
-      setSeerCooldown(0);
+      setVentCooldown(0);
+      setVentDwellLeft(null);
+      setVitalsOpen(false);
+      setVitalsBattery(SCIENTIST_VITALS_MAX_SEC);
       setPhotos([]);
       photosRef.current = [];
       setPhotoStore({});
@@ -1568,7 +1584,6 @@ export function App() {
       setCameraRollOpen(false);
       setLightboxPhoto(null);
       setPhotoToast(null);
-      setSeerResults([]);
       suspectIdRef.current = null;
       matchStartMsRef.current = Date.now();
       setCurrentRoomName('中庭・時計広場');
@@ -1813,24 +1828,26 @@ export function App() {
         canTask: Boolean(ctx?.nearestTask && !nearPanel && !ventId && !comms),
         nearestTaskLabel: ctx?.nearestTask ? getTaskById(ctx.nearestTask.taskId)?.shortLabel ?? null : null,
         nearestTaskStage: ctx?.nearestTask?.stage ?? null,
-        canVent: Boolean(localRoleRef.current === 'prankster' && ctx?.nearestVentId),
+        canVent: Boolean(
+          (localRoleRef.current === 'prankster' ||
+            (localRoleRef.current === 'engineer' && ventCdRef.current <= 0)) &&
+            ctx?.nearestVentId
+        ),
         inVentId: ventId,
         linkedVents: ventId ? getLinkedVents(ventId) : [],
         sabotageCooldown: sabotageCdRef.current,
         canPhoto: Boolean(localRoleRef.current === 'newspaper' && photoChargesRef.current > 0),
         photoCharges: photoChargesRef.current,
         photoCooldown: photoCdRef.current,
-        canSeer: Boolean(localRoleRef.current === 'seer' && seerChargesRef.current > 0 && ctx?.nearestSeerTarget),
-        seerTargetName: ctx?.nearestSeerTarget?.name ?? null,
-        seerCharges: seerChargesRef.current,
-        seerCooldown: seerCdRef.current,
+        ventCooldown: ventCdRef.current,
+        ventDwellLeft: ventDwellRef.current,
         commsActive: comms,
       });
     }, 120);
     return () => window.clearInterval(id);
   }, [syncState.screen]);
 
-  // 1s match timer: cooldown ticks + sabotage countdowns
+  // 1s match timer: cooldown ticks + scientist vitals battery + engineer vent limit + sabotage countdowns
   useEffect(() => {
     if (syncState.screen !== 'playing') return;
     const timer = window.setInterval(() => {
@@ -1838,7 +1855,36 @@ export function App() {
       setEmergencyCooldown((v) => Math.max(0, v - 1));
       setSabotageCooldown((v) => Math.max(0, v - 1));
       setPhotoCooldown((v) => Math.max(0, v - 1));
-      setSeerCooldown((v) => Math.max(0, v - 1));
+      setVentCooldown((v) => Math.max(0, v - 1));
+
+      if (localRoleRef.current === 'engineer' && inVentIdRef.current && ventDwellRef.current !== null) {
+        const nextDwell = Math.max(0, ventDwellRef.current - 1);
+        setVentDwellLeft(nextDwell);
+        if (nextDwell <= 0) {
+          schoolAudio.playVent();
+          setInVentId(null);
+          setVentDwellLeft(null);
+          setVentCooldown(ENGINEER_VENT_COOLDOWN_SEC);
+          showToast('滞在上限に達したため抜け道から出ました。');
+        }
+      }
+
+      if (localRoleRef.current === 'scientist') {
+        if (vitalsOpenRef.current) {
+          if (isActionDisabledByComms(syncRef.current.sabotage)) {
+            setVitalsOpen(false);
+          } else {
+            const nextBat = Math.max(0, vitalsBatteryRef.current - 1);
+            setVitalsBattery(nextBat);
+            if (nextBat <= 0) {
+              setVitalsOpen(false);
+              showToast('バイタル端末の電池が切れました。タスク完了で充電できます。');
+            }
+          }
+        } else if (vitalsBatteryRef.current < SCIENTIST_VITALS_MAX_SEC) {
+          setVitalsBattery((b) => Math.min(SCIENTIST_VITALS_MAX_SEC, b + 0.2));
+        }
+      }
 
       const net = netRef.current;
       const isHostAuth = net?.isHost ?? syncRef.current.isSolo;
@@ -2171,13 +2217,19 @@ export function App() {
   }, [commitAndBroadcast, showToast]);
 
   const handleToggleVent = useCallback(() => {
-    if (syncRef.current.screen !== 'playing' || localRoleRef.current !== 'prankster') return;
+    const role = localRoleRef.current;
+    if (syncRef.current.screen !== 'playing' || (role !== 'prankster' && role !== 'engineer')) return;
     schoolAudio.unlock();
     if (inVentIdRef.current) {
       schoolAudio.playVent();
       setInVentId(null);
+      setVentDwellLeft(null);
+      if (role === 'engineer') {
+        setVentCooldown(ENGINEER_VENT_COOLDOWN_SEC);
+      }
       return;
     }
+    if (role === 'engineer' && ventCdRef.current > 0) return;
     const ctx = schoolRendererRef.current?.getActionContext() ?? lastActionCtxRef.current;
     if (!ctx?.nearestVentId) return;
     const v = getVentById(ctx.nearestVentId);
@@ -2185,6 +2237,9 @@ export function App() {
     schoolAudio.playVent();
     schoolRendererRef.current?.teleportLocal(v.x, v.y);
     setInVentId(v.id);
+    if (role === 'engineer') {
+      setVentDwellLeft(ENGINEER_VENT_MAX_SEC);
+    }
     setSabotageMenuOpen(false);
   }, []);
 
@@ -2324,33 +2379,25 @@ export function App() {
     showToast('現在のフェーズの残時間を5秒に設定しました。');
   }, [commitAndBroadcast, showToast]);
 
-  const handleSeerInspect = useCallback(() => {
+  const handleToggleVitals = useCallback(() => {
     const cur = syncRef.current;
-    if (cur.screen !== 'playing' || localRoleRef.current !== 'seer') return;
-    if (seerChargesRef.current <= 0 || seerCdRef.current > 0 || isActionDisabledByComms(cur.sabotage)) {
+    if (cur.screen !== 'playing' || localRoleRef.current !== 'scientist') return;
+    schoolAudio.unlock();
+    if (vitalsOpenRef.current) {
+      schoolAudio.playTap();
+      setVitalsOpen(false);
       return;
     }
-    const ctx = schoolRendererRef.current?.getActionContext() ?? lastActionCtxRef.current;
-    const target = ctx?.nearestSeerTarget;
-    if (!target || !ctx) return;
-    schoolAudio.unlock();
+    if (isActionDisabledByComms(cur.sabotage)) {
+      showToast('放送妨害中はバイタル端末が使えません。');
+      return;
+    }
+    if (vitalsBatteryRef.current <= 0) {
+      showToast('電池切れです。タスク完了で充電できます。');
+      return;
+    }
     schoolAudio.playSeerChime();
-    setSeerCharges((c) => Math.max(0, c - 1));
-    setSeerCooldown(SEER_COOLDOWN_SEC);
-
-    const isPrankster = rolesMapRef.current[target.id] === 'prankster';
-    const result: SeerCheckResult = {
-      targetId: target.id,
-      targetName: target.name,
-      targetColor: target.appearance.color,
-      isPrankster,
-      roomName: ctx.roomName,
-      timestamp: Date.now(),
-    };
-    setSeerResults((prev) => [...prev.filter((r) => r.targetId !== target.id), result]);
-    showToast(
-      `占い結果：${target.name} は「${isPrankster ? 'イタズラ屋（黒）' : '生徒陣営（シロ）'}」`
-    );
+    setVitalsOpen(true);
   }, [showToast]);
 
   const handleCastVote = useCallback((targetId: string) => {
@@ -2386,17 +2433,20 @@ export function App() {
     setLocalRole(role);
     localRoleRef.current = role;
     setInVentId(null);
+    setVentDwellLeft(null);
+    setVentCooldown(0);
+    setVitalsOpen(false);
+    setVitalsBattery(SCIENTIST_VITALS_MAX_SEC);
     setSabotageMenuOpen(false);
     setKillCooldown(0);
     setSabotageCooldown(0);
     setPhotoCooldown(0);
-    setSeerCooldown(0);
     setRolesMap((prev) => {
       const next = { ...prev, [localPlayerIdRef.current]: role };
       rolesMapRef.current = next;
       return next;
     });
-    showToast(`試遊モード：役職を「${role === 'prankster' ? 'イタズラ屋' : role === 'newspaper' ? '新聞部' : role === 'seer' ? '占い師' : '一般生徒'}」に切替`);
+    showToast(`試遊モード：役職を「${roleDisplayName(role)}」に切替`);
   }, [showToast]);
 
   const handleOpenNearestTask = useCallback(() => {
@@ -2450,6 +2500,9 @@ export function App() {
       );
       myTasksRef.current = nextList;
       setMyTasks(nextList);
+      if (localRoleRef.current === 'scientist') {
+        setVitalsBattery((b) => Math.min(SCIENTIST_VITALS_MAX_SEC, b + 6));
+      }
       showToast(stage === 'deliver' ? '配達完了！タスクが進みました' : 'タスク完了！');
 
       if (net && !net.isHost && !net.isSolo) {
@@ -2561,13 +2614,13 @@ export function App() {
       vent: handleToggleVent,
       ability: () => {
         if (localRoleRef.current === 'newspaper') handleTakePhoto();
-        else if (localRoleRef.current === 'seer') handleSeerInspect();
+        else if (localRoleRef.current === 'scientist') handleToggleVitals();
       },
       sabotageToggle: () => {
         if (localRoleRef.current === 'prankster') setSabotageMenuOpen((v) => !v);
       },
     };
-  }, [handleEmergency, handleKill, handleOpenNearestTask, handleRepair, handleReport, handleSeerInspect, handleTakePhoto, handleToggleVent]);
+  }, [handleEmergency, handleKill, handleOpenNearestTask, handleRepair, handleReport, handleTakePhoto, handleToggleVent, handleToggleVitals]);
 
   const handleLeave = useCallback(() => {
     schoolAudio.playTap();
@@ -2703,7 +2756,18 @@ export function App() {
                 actions={actionState}
                 latestPhotos={photos}
                 photoToast={photoToast}
-                seerResults={seerResults}
+                vitalsEntries={syncState.players.map((p): VitalsEntry => {
+                  const hasUnreported = syncState.bodies.some((b) => !b.reported && b.victimId === p.id);
+                  return {
+                    id: p.id,
+                    name: p.name,
+                    color: p.appearance.color,
+                    status: p.alive ? 'ok' : hasUnreported ? 'trapped' : 'absent',
+                  };
+                })}
+                vitalsOpen={vitalsOpen}
+                vitalsBattery={vitalsBattery}
+                vitalsMaxBattery={SCIENTIST_VITALS_MAX_SEC}
                 getTelemetry={getMinimapTelemetry}
                 onToggleMap={() => {
                   schoolAudio.playTap();
@@ -2739,7 +2803,7 @@ export function App() {
                   setPhotoToast(null);
                   setLightboxPhoto(ph);
                 }}
-                onSeerInspect={handleSeerInspect}
+                onToggleVitals={handleToggleVitals}
                 onSwitchSoloRole={syncState.isSolo ? handleSwitchSoloRole : undefined}
                 onDebugCapturePhoto={handleDebugCapturePhoto}
                 onDebugStartMeeting={isHost ? handleDebugStartMeeting : undefined}
@@ -2803,7 +2867,6 @@ export function App() {
               tasksCompleted={syncState.tasksCompleted}
               tasksTotal={syncState.tasksTotal}
               chat={syncState.chat}
-              seerResults={localRole === 'seer' ? seerResults : []}
               photoStore={photoStore}
               onOpenPhoto={(ph) => {
                 schoolAudio.playTap();

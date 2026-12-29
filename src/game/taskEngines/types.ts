@@ -14,7 +14,10 @@ export type TaskSfxName =
   | 'swipe'
   | 'beep_ok'
   | 'water'
-  | 'latch';
+  | 'latch'
+  | 'rumble'
+  | 'click_lock'
+  | 'rotate';
 
 export interface TaskMountContext {
   taskId: string;

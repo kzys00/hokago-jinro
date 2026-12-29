@@ -674,14 +674,15 @@ export class LobbyClassroomRenderer {
       }
     };
 
-    drawChalkItem('人数', `${rules.maxPlayers}名`, BOARD_X + 22, BOARD_Y + 50, true);
-    drawChalkItem('イタズラ屋', `${rules.pranksterCount}`, BOARD_X + 125, BOARD_Y + 50, true);
-    drawChalkItem('新聞部', `${rules.newspaperCount}`, BOARD_X + 245, BOARD_Y + 50, rules.newspaperCount > 0);
-    drawChalkItem('占い師', `${rules.seerCount}`, BOARD_X + 345, BOARD_Y + 50, rules.seerCount > 0);
-    drawChalkItem('生徒', `${Math.max(0, v.studentCount)}`, BOARD_X + 448, BOARD_Y + 50, false);
+    drawChalkItem('人数', `${rules.maxPlayers}名`, BOARD_X + 20, BOARD_Y + 50, true);
+    drawChalkItem('悪戯屋', `${rules.pranksterCount}`, BOARD_X + 106, BOARD_Y + 50, true);
+    drawChalkItem('新聞', `${rules.newspaperCount}`, BOARD_X + 190, BOARD_Y + 50, rules.newspaperCount > 0);
+    drawChalkItem('整備', `${rules.engineerCount}`, BOARD_X + 266, BOARD_Y + 50, rules.engineerCount > 0);
+    drawChalkItem('保健', `${rules.scientistCount}`, BOARD_X + 342, BOARD_Y + 50, rules.scientistCount > 0);
+    drawChalkItem('生徒', `${Math.max(0, v.studentCount)}`, BOARD_X + 418, BOARD_Y + 50, false);
 
-    drawChalkItem('タスク', `${rules.taskCount}個`, BOARD_X + 22, BOARD_Y + 78, true);
-    drawChalkItem('反省文CD', `${rules.killCooldownSec}秒`, BOARD_X + 130, BOARD_Y + 78, true);
+    drawChalkItem('タスク', `${rules.taskCount}個`, BOARD_X + 20, BOARD_Y + 78, true);
+    drawChalkItem('イタズラCD', `${rules.killCooldownSec}秒`, BOARD_X + 126, BOARD_Y + 78, true);
     drawChalkItem('射程', killRangeLabel(rules.killRange), BOARD_X + 265, BOARD_Y + 78, false);
     drawChalkItem('視界', `${rules.studentVision.toFixed(2)}/${rules.pranksterVision.toFixed(2)}`, BOARD_X + 348, BOARD_Y + 78, false);
 

@@ -3,7 +3,6 @@ import {
   Bell,
   Camera,
   Check,
-  Eye,
   FileWarning,
   Ghost,
   Lock,
@@ -18,7 +17,6 @@ import {
   MeetingState,
   PhotoEvidence,
   PlayerState,
-  SeerCheckResult,
   TaskBarMode,
 } from '../game/types';
 import { filterVisibleChat, formatMmSs, remainingSecFromEnd } from '../game/gameLogic';
@@ -33,7 +31,6 @@ interface Props {
   tasksCompleted: number;
   tasksTotal: number;
   chat: ChatMessage[];
-  seerResults: SeerCheckResult[];
   photoStore: Record<string, PhotoEvidence>;
   onOpenPhoto: (photo: PhotoEvidence) => void;
   onCastVote: (targetId: string) => void;
@@ -51,7 +48,6 @@ export const MeetingOverlay: React.FC<Props> = ({
   tasksCompleted,
   tasksTotal,
   chat,
-  seerResults,
   photoStore,
   onOpenPhoto,
   onCastVote,
@@ -117,12 +113,6 @@ export const MeetingOverlay: React.FC<Props> = ({
     return map;
   }, [meeting.votes, players]);
 
-  const seerMap = useMemo(() => {
-    const m = new Map<string, boolean>();
-    for (const r of seerResults) m.set(r.targetId, r.isPrankster);
-    return m;
-  }, [seerResults]);
-
   const handleSubmitChat = (e: React.FormEvent) => {
     e.preventDefault();
     const clean = draft.trim();
@@ -134,7 +124,7 @@ export const MeetingOverlay: React.FC<Props> = ({
   const phaseTitle =
     meeting.phase === 'intro'
       ? meeting.reason === 'report'
-        ? '反省文100枚を発見！'
+        ? 'イタズラのトラップを発見！'
         : '緊急会議招集！'
       : meeting.phase === 'discussion'
       ? '討論タイム'
@@ -396,7 +386,6 @@ export const MeetingOverlay: React.FC<Props> = ({
                 const isSelected = selectedId === p.id;
                 const hasVoted = Boolean(meeting.votes[p.id]);
                 const votesOnMe = votersByTarget[p.id] ?? [];
-                const seerTag = seerMap.get(p.id);
 
                 return (
                   <div
@@ -449,18 +438,6 @@ export const MeetingOverlay: React.FC<Props> = ({
                           {isReporter && (
                             <span className="rounded bg-[#d4655a]/35 px-1 py-px text-[9px] font-bold text-[#f6aba3]">
                               通報
-                            </span>
-                          )}
-                          {seerTag !== undefined && (
-                            <span
-                              className={`inline-flex items-center gap-0.5 rounded px-1 py-px text-[9px] font-bold ${
-                                seerTag
-                                  ? 'bg-[#d4655a]/45 text-[#ffd5cf]'
-                                  : 'bg-[#6ba38d]/45 text-[#cef5e6]'
-                              }`}
-                            >
-                              <Eye className="h-2.5 w-2.5" />
-                              {seerTag ? '黒' : 'シロ'}
                             </span>
                           )}
                         </div>
