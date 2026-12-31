@@ -83,6 +83,7 @@ interface Props {
   tasksTotal: number;
   myTasks: PlayerTaskProgress[];
   carryingTaskId: string | null;
+  carrySway?: { active: boolean; pct: number; slowed: boolean };
   actions: PlayingActionState;
   latestPhotos: PhotoEvidence[];
   photoToast: PhotoEvidence | null;
@@ -208,6 +209,7 @@ export const PlayingHUD: React.FC<Props> = ({
   tasksTotal,
   myTasks,
   carryingTaskId,
+  carrySway,
   actions,
   latestPhotos,
   photoToast,
@@ -297,12 +299,42 @@ export const PlayingHUD: React.FC<Props> = ({
 
         {/* Active Carry Status Badge */}
         {carryingTaskId && (
-          <div
-            data-testid="carrying-badge"
-            className="glass-panel-soft inline-flex items-center gap-1.5 rounded-md border border-[#e68a3e]/60 bg-[#3a2818]/90 px-2.5 py-1 text-[10.5px] font-bold text-[#ffd6a6] w-fit"
-          >
-            <Package className="h-3.5 w-3.5 text-[#f5ce52]" />
-            <span>運搬中：{getTaskById(carryingTaskId)?.shortLabel ?? '荷物'}（速度92%）</span>
+          <div className="space-y-1 w-fit">
+            <div
+              data-testid="carrying-badge"
+              className="glass-panel-soft inline-flex items-center gap-1.5 rounded-md border border-[#e68a3e]/60 bg-[#3a2818]/90 px-2.5 py-1 text-[10.5px] font-bold text-[#ffd6a6] w-fit"
+            >
+              <Package className="h-3.5 w-3.5 text-[#f5ce52]" />
+              <span>
+                運搬中：{getTaskById(carryingTaskId)?.shortLabel ?? '荷物'}（
+                {carrySway?.active && carrySway.slowed ? '衝撃減速中!' : '速度92%'}）
+              </span>
+            </div>
+            {carrySway?.active && (
+              <div
+                data-testid="reagent-sway-gauge"
+                className="glass-panel-soft rounded-md border border-[#f1efea]/16 px-2 py-1 w-48 sm:w-52"
+              >
+                <div className="flex items-center justify-between text-[9.5px] font-bold mb-1">
+                  <span className={carrySway.slowed ? 'text-[#f2958b]' : 'text-[#f5ce52]'}>
+                    水平揺れゲージ
+                  </span>
+                  <span className="font-mono text-[#f1efea]">{carrySway.pct}%</span>
+                </div>
+                <div className="h-2 w-full rounded-sm bg-[#1f2630]/80 overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-100 ${
+                      carrySway.slowed || carrySway.pct >= 80
+                        ? 'bg-[#d4655a]'
+                        : carrySway.pct >= 50
+                        ? 'bg-[#f5ce52]'
+                        : 'bg-[#6ba38d]'
+                    }`}
+                    style={{ width: `${Math.min(100, Math.max(0, carrySway.pct))}%` }}
+                  />
+                </div>
+              </div>
+            )}
           </div>
         )}
 

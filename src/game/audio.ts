@@ -704,6 +704,62 @@ class SchoolAudioEngine {
       return;
     }
 
+    if (name === 'piano_note') {
+      // Warm upright school piano tone (param: 0..6 = C4..B4, or freq >= 100)
+      const scale = [261.63, 293.66, 329.63, 349.23, 392.0, 440.0, 493.88, 523.25];
+      const f = param >= 100 ? param : scale[Math.max(0, Math.min(scale.length - 1, Math.round(param)))];
+      const osc = ctx.createOscillator();
+      const harm = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      harm.type = 'sine';
+      osc.frequency.setValueAtTime(f, now);
+      harm.frequency.setValueAtTime(f * 2, now);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.16 * this.volume, now + 0.014);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+      const hGain = ctx.createGain();
+      hGain.gain.setValueAtTime(0.045 * this.volume, now);
+      hGain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+      osc.connect(gain).connect(ctx.destination);
+      harm.connect(hGain).connect(ctx.destination);
+      osc.start(now);
+      harm.start(now);
+      osc.stop(now + 0.44);
+      harm.stop(now + 0.25);
+      return;
+    }
+
+    if (name === 'barcode_beep') {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(2080, now);
+      gain.gain.setValueAtTime(0.1 * this.volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.09);
+      return;
+    }
+
+    if (name === 'warn_alarm') {
+      [0, 0.14].forEach((offset) => {
+        const t = now + offset;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(760, t);
+        osc.frequency.linearRampToValueAtTime(520, t + 0.1);
+        gain.gain.setValueAtTime(0.085 * this.volume, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.115);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + 0.12);
+      });
+      return;
+    }
+
     if (name === 'error') {
       this.playError();
       return;

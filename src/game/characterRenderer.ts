@@ -19,6 +19,7 @@ export interface CharacterRenderOptions {
   isHost?: boolean;
   bubbleText?: string;
   bubbleActive?: boolean;
+  isGhost?: boolean;
 }
 
 /** Shifts a hex color brighter (+amount) or darker (-amount) for clean cel-shading. */
@@ -61,6 +62,7 @@ export function drawStudentCharacter(
     isHost = false,
     bubbleText,
     bubbleActive = false,
+    isGhost = false,
   } = opts;
 
   const speedRatio = moving ? Math.min(1, opts.speedRatio ?? 0.9) : 0;
@@ -99,26 +101,65 @@ export function drawStudentCharacter(
   ctx.translate(x, y);
   ctx.scale(scale, scale);
 
-  // Personal color ring on floor
-  if (showRing) {
-    ctx.strokeStyle = a.color;
-    ctx.globalAlpha = isLocal ? 0.92 : 0.62;
-    ctx.lineWidth = isLocal ? 3.2 : 2.3;
+  const ghostPulse = isGhost ? 0.5 + 0.5 * Math.sin(elapsed * 3.1 + blinkSeed) : 0;
+
+  // Ethereal cyan-white ghost aura & drifting wisps (behind silhouette)
+  if (isGhost) {
+    const aura = ctx.createRadialGradient(0, -40, 8, 0, -40, 48 + ghostPulse * 6);
+    aura.addColorStop(0, 'rgba(195, 240, 255, 0.42)');
+    aura.addColorStop(0.55, 'rgba(130, 208, 245, 0.16)');
+    aura.addColorStop(1, 'rgba(130, 208, 245, 0)');
+    ctx.fillStyle = aura;
     ctx.beginPath();
-    ctx.ellipse(0, 0, 22, 9, 0, 0, Math.PI * 2);
-    ctx.stroke();
-    if (isLocal) {
-      ctx.globalAlpha = 0.2;
-      ctx.fillStyle = a.color;
+    ctx.ellipse(0, -42, 48 + ghostPulse * 6, 56 + ghostPulse * 5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Softly rising miniature spirit wisps around the ghost
+    for (let w = 0; w < 3; w++) {
+      const wt = elapsed * 1.45 + w * 2.1 + blinkSeed;
+      const wx = Math.sin(wt * 1.3 + w) * (20 + w * 4);
+      const wy = -12 - ((wt * 14) % 58);
+      const wr = 2.1 + (w % 2) * 1.1;
+      const wa = Math.max(0, Math.sin(((wt * 14) % 58) / 58 * Math.PI)) * 0.65;
+      ctx.fillStyle = `rgba(218, 247, 255, ${wa.toFixed(3)})`;
       ctx.beginPath();
-      ctx.ellipse(0, 0, 20, 7.8, 0, 0, Math.PI * 2);
+      ctx.arc(wx, wy, wr, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.globalAlpha = 1;
   }
 
-  // Soft contact shadow
-  if (showShadow) {
+  // Personal color ring on floor (ethereal dashed spirit ring for ghosts)
+  if (showRing) {
+    if (isGhost) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(176, 232, 255, 0.78)';
+      ctx.lineWidth = isLocal ? 2.4 : 1.8;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.ellipse(0, 4, 21 + ghostPulse * 2.5, 8 + ghostPulse * 0.8, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    } else {
+      ctx.strokeStyle = a.color;
+      ctx.globalAlpha = isLocal ? 0.92 : 0.62;
+      ctx.lineWidth = isLocal ? 3.2 : 2.3;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 22, 9, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      if (isLocal) {
+        ctx.globalAlpha = 0.2;
+        ctx.fillStyle = a.color;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 20, 7.8, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // Soft contact shadow (omitted for weightless ghosts)
+  if (showShadow && !isGhost) {
     const sScale = 1 - Math.min(0.18, strideBounce * 0.032);
     ctx.fillStyle = 'rgba(24, 18, 13, 0.28)';
     ctx.beginPath();
@@ -131,95 +172,125 @@ export function drawStudentCharacter(
   ctx.translate(0, -bob);
   ctx.rotate(tilt);
 
+  // Ghost spectral transparency
+  if (isGhost) {
+    ctx.globalAlpha = 0.74;
+  }
+
   // ── 1. BACK HAIR (flows behind shoulders & torso) ──
   ctx.save();
   ctx.scale(dir, 1);
   drawBackHair(ctx, a, hairDark, outline, hairSway);
   ctx.restore();
 
-  // ── 2. LEGS, SOCKS & LOAFERS ──
-  const sockH = a.sockLength === 'high' ? 14 : a.sockLength === 'mid' ? 10 : 5.5;
-  const drawLeg = (lx: number, swingY: number) => {
-    ctx.save();
-    ctx.translate(lx, swingY * 0.45);
-    // Exposed skin calf
-    ctx.fillStyle = a.skinTone;
-    ctx.fillRect(-3.6, -24, 7.2, 18);
-    // Sock
-    ctx.fillStyle = sockMain;
-    ctx.strokeStyle = outline;
-    ctx.lineWidth = 1.2;
-    ctx.fillRect(-3.8, -6 - sockH, 7.6, sockH);
-    ctx.strokeRect(-3.8, -6 - sockH, 7.6, sockH);
-    // Subtle dark cuff line for high socks
-    if (a.sockLength === 'high') {
-      ctx.fillStyle = shadeHex(a.neckColor, -0.15);
-      ctx.fillRect(-3.8, -6 - sockH, 7.6, 2);
-    }
-    // Brown leather loafer
-    ctx.fillStyle = shoeMain;
-    ctx.strokeStyle = outline;
+  // ── 2. LEGS, SOCKS & LOAFERS — or WAVY GHOST TAIL HEM ──
+  if (isGhost) {
+    const wave1 = Math.sin(elapsed * 5.2 + blinkSeed) * 3.8;
+    const wave2 = Math.cos(elapsed * 4.4 + blinkSeed + 1.2) * 3.2;
+    const tailGrad = ctx.createLinearGradient(0, -28, 0, 4);
+    tailGrad.addColorStop(0, 'rgba(218, 244, 255, 0.92)');
+    tailGrad.addColorStop(0.65, 'rgba(170, 224, 248, 0.65)');
+    tailGrad.addColorStop(1, 'rgba(170, 224, 248, 0)');
+    ctx.fillStyle = tailGrad;
+    ctx.strokeStyle = 'rgba(130, 198, 228, 0.55)';
     ctx.lineWidth = 1.4;
     ctx.beginPath();
-    ctx.roundRect(-4.6 + dir * 0.8, -7.2, 9.6, 7.2, [3.2, 3.2, 2.2, 2.2]);
-    ctx.fill();
-    ctx.stroke();
-    // Shoe sheen
-    ctx.fillStyle = shoeHighlight;
-    ctx.fillRect(-2.6 + dir * 0.8, -6.1, 4.4, 1.8);
-    ctx.restore();
-  };
-
-  drawLeg(-5.6, -legSwing);
-  drawLeg(5.6, legSwing);
-
-  // ── 3. BOTTOMS (Pleated Skirt or Tailored Slacks) ──
-  ctx.lineWidth = 1.6;
-  ctx.strokeStyle = outline;
-  if (a.bottomStyle === 'skirt') {
-    const hemSway = hairSway * 0.35;
-    ctx.fillStyle = skirtMain;
-    ctx.beginPath();
-    ctx.moveTo(-12.5, -26);
-    ctx.lineTo(12.5, -26);
-    ctx.lineTo(16.8 + hemSway, -12.5);
-    ctx.lineTo(-16.8 + hemSway, -12.5);
+    ctx.moveTo(-14.5, -26);
+    ctx.lineTo(14.5, -26);
+    ctx.quadraticCurveTo(18 + wave1 * 0.4, -10, 14 + wave2 * 0.5, -2);
+    ctx.quadraticCurveTo(9, 4 + wave1 * 0.55, 5, -5);
+    ctx.quadraticCurveTo(1, 5 - wave2 * 0.6, -4, -5);
+    ctx.quadraticCurveTo(-9, 3 - wave1 * 0.55, -14 + wave2 * 0.4, -3);
+    ctx.quadraticCurveTo(-18 - wave1 * 0.3, -10, -14.5, -26);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
-
-    // Pleat shading folds
-    ctx.strokeStyle = skirtShade;
-    ctx.lineWidth = 1.4;
-    for (let i = -2; i <= 2; i++) {
+  } else {
+    const sockH = a.sockLength === 'high' ? 14 : a.sockLength === 'mid' ? 10 : 5.5;
+    const drawLeg = (lx: number, swingY: number) => {
+      ctx.save();
+      ctx.translate(lx, swingY * 0.45);
+      // Exposed skin calf
+      ctx.fillStyle = a.skinTone;
+      ctx.fillRect(-3.6, -24, 7.2, 18);
+      // Sock
+      ctx.fillStyle = sockMain;
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 1.2;
+      ctx.fillRect(-3.8, -6 - sockH, 7.6, sockH);
+      ctx.strokeRect(-3.8, -6 - sockH, 7.6, sockH);
+      // Subtle dark cuff line for high socks
+      if (a.sockLength === 'high') {
+        ctx.fillStyle = shadeHex(a.neckColor, -0.15);
+        ctx.fillRect(-3.8, -6 - sockH, 7.6, 2);
+      }
+      // Brown leather loafer
+      ctx.fillStyle = shoeMain;
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
-      ctx.moveTo(i * 4.4, -25.2);
-      ctx.lineTo(i * 5.8 + hemSway * 0.8, -13.2);
+      ctx.roundRect(-4.6 + dir * 0.8, -7.2, 9.6, 7.2, [3.2, 3.2, 2.2, 2.2]);
+      ctx.fill();
+      ctx.stroke();
+      // Shoe sheen
+      ctx.fillStyle = shoeHighlight;
+      ctx.fillRect(-2.6 + dir * 0.8, -6.1, 4.4, 1.8);
+      ctx.restore();
+    };
+
+    drawLeg(-5.6, -legSwing);
+    drawLeg(5.6, legSwing);
+  }
+
+  // ── 3. BOTTOMS (Pleated Skirt or Tailored Slacks — softened translucent for ghosts) ──
+  if (!isGhost) {
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = outline;
+    if (a.bottomStyle === 'skirt') {
+      const hemSway = hairSway * 0.35;
+      ctx.fillStyle = skirtMain;
+      ctx.beginPath();
+      ctx.moveTo(-12.5, -26);
+      ctx.lineTo(12.5, -26);
+      ctx.lineTo(16.8 + hemSway, -12.5);
+      ctx.lineTo(-16.8 + hemSway, -12.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Pleat shading folds
+      ctx.strokeStyle = skirtShade;
+      ctx.lineWidth = 1.4;
+      for (let i = -2; i <= 2; i++) {
+        ctx.beginPath();
+        ctx.moveTo(i * 4.4, -25.2);
+        ctx.lineTo(i * 5.8 + hemSway * 0.8, -13.2);
+        ctx.stroke();
+      }
+      // Subtle skirt hem trim stripe
+      ctx.strokeStyle = 'rgba(241, 239, 234, 0.22)';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(-15.5 + hemSway, -15.0);
+      ctx.lineTo(15.5 + hemSway, -15.0);
+      ctx.stroke();
+    } else {
+      // Neat school slacks with subtle crease
+      ctx.fillStyle = skirtMain;
+      ctx.beginPath();
+      ctx.roundRect(-10.8, -26.5, 9.4, 18.5 - Math.max(0, legSwing * 0.3), 2.5);
+      ctx.roundRect(1.4, -26.5, 9.4, 18.5 + Math.min(0, legSwing * 0.3), 2.5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = skirtShade;
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(-6.2, -25);
+      ctx.lineTo(-6.2, -10);
+      ctx.moveTo(6.2, -25);
+      ctx.lineTo(6.2, -10);
       ctx.stroke();
     }
-    // Subtle skirt hem trim stripe
-    ctx.strokeStyle = 'rgba(241, 239, 234, 0.22)';
-    ctx.lineWidth = 1.1;
-    ctx.beginPath();
-    ctx.moveTo(-15.5 + hemSway, -15.0);
-    ctx.lineTo(15.5 + hemSway, -15.0);
-    ctx.stroke();
-  } else {
-    // Neat school slacks with subtle crease
-    ctx.fillStyle = skirtMain;
-    ctx.beginPath();
-    ctx.roundRect(-10.8, -26.5, 9.4, 18.5 - Math.max(0, legSwing * 0.3), 2.5);
-    ctx.roundRect(1.4, -26.5, 9.4, 18.5 + Math.min(0, legSwing * 0.3), 2.5);
-    ctx.fill();
-    ctx.stroke();
-    ctx.strokeStyle = skirtShade;
-    ctx.lineWidth = 1.1;
-    ctx.beginPath();
-    ctx.moveTo(-6.2, -25);
-    ctx.lineTo(-6.2, -10);
-    ctx.moveTo(6.2, -25);
-    ctx.lineTo(6.2, -10);
-    ctx.stroke();
   }
 
   // ── 4. ARMS (Back/Side arms with uniform sleeves) ──
@@ -612,19 +683,58 @@ export function drawStudentCharacter(
   }
 
   ctx.restore(); // end head transform
+
+  // Soft radial pale spirit sheen + floating halo ring above head for ghosts
+  if (isGhost) {
+    const sheen = ctx.createRadialGradient(0, -48, 4, 0, -48, 34);
+    sheen.addColorStop(0, 'rgba(218, 245, 255, 0.24)');
+    sheen.addColorStop(0.65, 'rgba(182, 232, 252, 0.10)');
+    sheen.addColorStop(1, 'rgba(182, 232, 252, 0)');
+    ctx.fillStyle = sheen;
+    ctx.beginPath();
+    ctx.ellipse(0, -48, 28, 38, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.globalAlpha = 0.92;
+    ctx.strokeStyle = '#E8FAFF';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.ellipse(0, -88 + Math.sin(elapsed * 3.8 + blinkSeed) * 1.8, 12.5, 3.8, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(130, 212, 248, 0.72)';
+    ctx.lineWidth = 5;
+    ctx.globalAlpha = 0.32;
+    ctx.beginPath();
+    ctx.ellipse(0, -88 + Math.sin(elapsed * 3.8 + blinkSeed) * 1.8, 12.5, 3.8, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
   ctx.restore(); // end body bob/tilt transform
 
   // ── 8. OVERHEAD NAME TAG & SPEECH BUBBLE ──
   if (nameLabel) {
     ctx.font = 'bold 11.5px sans-serif';
-    const label = isHost ? `★ ${nameLabel}` : nameLabel;
+    const baseLabel = isHost ? `★ ${nameLabel}` : nameLabel;
+    const label = isGhost && !baseLabel.includes('幽霊') ? `幽霊・${baseLabel}` : baseLabel;
     const tw = ctx.measureText(label).width;
-    const tagY = -102 - bob * 0.35;
-    ctx.fillStyle = isLocal ? 'rgba(22, 28, 40, 0.90)' : 'rgba(22, 28, 40, 0.72)';
-    ctx.beginPath();
-    ctx.roundRect(-tw / 2 - 7, tagY - 9.5, tw + 14, 19, 5);
-    ctx.fill();
-    ctx.fillStyle = isLocal ? PALETTE.chalkYellow : PALETTE.chalkWhite;
+    const tagY = (isGhost ? -108 : -102) - bob * 0.35;
+    if (isGhost) {
+      ctx.fillStyle = 'rgba(20, 42, 62, 0.80)';
+      ctx.strokeStyle = 'rgba(168, 232, 255, 0.85)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.roundRect(-tw / 2 - 8, tagY - 9.5, tw + 16, 19, 6);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#E2F8FF';
+    } else {
+      ctx.fillStyle = isLocal ? 'rgba(22, 28, 40, 0.90)' : 'rgba(22, 28, 40, 0.72)';
+      ctx.beginPath();
+      ctx.roundRect(-tw / 2 - 7, tagY - 9.5, tw + 14, 19, 5);
+      ctx.fill();
+      ctx.fillStyle = isLocal ? PALETTE.chalkYellow : PALETTE.chalkWhite;
+    }
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(label, 0, tagY);
@@ -1155,6 +1265,289 @@ function drawCarriedItem(
       ctx.fillRect(-3, -10, 6, 18);
       break;
     }
+    case 'archive_box': {
+      // File tabs peeking out of open top before tape band
+      const tabCols = ['#5B82A6', '#D4655A', '#6BA38D', '#F5CE52'];
+      tabCols.forEach((c, i) => {
+        ctx.fillStyle = c;
+        ctx.strokeStyle = outline;
+        ctx.lineWidth = 1.1;
+        ctx.fillRect(-10 + i * 5.2, -13, 4.6, 7);
+        ctx.strokeRect(-10 + i * 5.2, -13, 4.6, 7);
+      });
+      // Cardboard banker's archive box
+      ctx.fillStyle = '#C9A87C';
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.roundRect(-13, -8, 26, 17, 2);
+      ctx.fill();
+      ctx.stroke();
+      // White label card & horizontal packing tape
+      ctx.fillStyle = '#F7F2E7';
+      ctx.fillRect(-8, -3, 16, 7);
+      ctx.fillStyle = '#73573E';
+      ctx.fillRect(-6, -1, 12, 1.4);
+      ctx.fillRect(-6, 1.6, 8, 1.4);
+      ctx.fillStyle = 'rgba(245,206,82,0.85)';
+      ctx.fillRect(-13, -8, 26, 3.2);
+      break;
+    }
+    case 'mic_reel': {
+      // Cable drum reel with orange flange & 2 microphones tucked on top
+      ctx.fillStyle = '#334155';
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, 10.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#D97B38';
+      ctx.beginPath();
+      ctx.arc(0, 0, 7.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#1E2D27';
+      ctx.beginPath();
+      ctx.arc(0, 0, 3.1, 0, Math.PI * 2);
+      ctx.fill();
+      // 2 handheld mics peeking above the drum
+      [-5, 5].forEach((mx) => {
+        ctx.fillStyle = '#4B5563';
+        ctx.fillRect(mx - 1.5, -13, 3, 7);
+        ctx.fillStyle = '#CBD5E1';
+        ctx.beginPath();
+        ctx.arc(mx, -13.5, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      });
+      break;
+    }
+    case 'swim_basket': {
+      // Blue/yellow kickboards & pull buoy inside mesh poolside basket
+      ctx.fillStyle = '#F5CE52';
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 1.2;
+      ctx.fillRect(-10, -13, 9, 8);
+      ctx.strokeRect(-10, -13, 9, 8);
+      ctx.fillStyle = '#5B82A6';
+      ctx.fillRect(-1, -14, 9, 9);
+      ctx.strokeRect(-1, -14, 9, 9);
+      ctx.fillStyle = '#6BA38D';
+      ctx.beginPath();
+      ctx.arc(7, -10, 3.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      // Ventilated white-cyan swim basket
+      ctx.fillStyle = 'rgba(140, 194, 224, 0.8)';
+      ctx.strokeStyle = '#262E3D';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(-12.5, -5);
+      ctx.lineTo(12.5, -5);
+      ctx.lineTo(10, 9.5);
+      ctx.lineTo(-10, 9.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(247,242,231,0.75)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(-11, 2);
+      ctx.lineTo(11, 2);
+      ctx.stroke();
+      break;
+    }
+    case 'instrument_case': {
+      // Hardshell charcoal instrument case with brass latches & curved handle
+      ctx.fillStyle = '#2B303A';
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.roundRect(-14, -7.5, 28, 16, 4.5);
+      ctx.fill();
+      ctx.stroke();
+      // Subtle molded rib
+      ctx.strokeStyle = '#4B5563';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(-11, 0.5);
+      ctx.lineTo(11, 0.5);
+      ctx.stroke();
+      // Handle on top
+      ctx.strokeStyle = '#1E293B';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.roundRect(-5, -12, 10, 5.5, 2.2);
+      ctx.stroke();
+      // 3 brass latches
+      ctx.fillStyle = '#F5CE52';
+      [-8, 0, 8].forEach((lx) => {
+        ctx.fillRect(lx - 1.6, -5.2, 3.2, 3.2);
+      });
+      break;
+    }
+    case 'film_case': {
+      // Brushed aluminum light-tight film case with subtle diagonal sheen & orange badge
+      ctx.fillStyle = '#CBD5E1';
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.roundRect(-12.5, -8, 25, 16.5, 3.5);
+      ctx.fill();
+      ctx.stroke();
+      // Dark lid rim
+      ctx.fillStyle = '#64748B';
+      ctx.fillRect(-12, -3.5, 24, 3);
+      // Black/yellow film canisters peek tag
+      ctx.fillStyle = '#1E2D27';
+      ctx.fillRect(-7, 2, 14, 4.2);
+      ctx.fillStyle = '#F5CE52';
+      ctx.fillRect(-6, 2.8, 5, 2.6);
+      // Handle
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.roundRect(-4.5, -12, 9, 4.5, 2);
+      ctx.stroke();
+      break;
+    }
+    case 'art_crate': {
+      // Wooden art supply crate with plaster bust silhouette & paint tubes peeking
+      ctx.fillStyle = '#EFECE4';
+      ctx.strokeStyle = '#64748B';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.arc(-5, -10.5, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#D4655A';
+      ctx.fillRect(2, -13, 3.2, 7.5);
+      ctx.fillStyle = '#5B82A6';
+      ctx.fillRect(6, -12, 3.2, 6.5);
+      // Slatted pine crate
+      ctx.fillStyle = '#B88D5E';
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.roundRect(-13, -6, 26, 15.5, 2.5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = '#7A5934';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(-12, -0.5);
+      ctx.lineTo(12, -0.5);
+      ctx.moveTo(-12, 4.5);
+      ctx.lineTo(12, 4.5);
+      ctx.stroke();
+      break;
+    }
+    case 'book_cart': {
+      // Two-tier atrium return cart with colorful book spines
+      const colors = ['#D4655A', '#5B82A6', '#6BA38D', '#F5CE52'];
+      colors.forEach((col, i) => {
+        ctx.fillStyle = col;
+        ctx.fillRect(-10 + i * 5, -13.5, 4.2, 8);
+      });
+      ctx.fillStyle = '#94A3B8';
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.roundRect(-13, -6, 26, 14, 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#64748B';
+      ctx.fillRect(-11.5, -1, 23, 2.2);
+      // Wheels
+      ctx.fillStyle = '#1E293B';
+      ctx.beginPath();
+      ctx.arc(-8, 9.5, 2.4, 0, Math.PI * 2);
+      ctx.arc(8, 9.5, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+    case 'exam_bag': {
+      // Kraft sealed exam envelope bag with crimson flap string & red seal
+      ctx.fillStyle = '#C9A87C';
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.roundRect(-12, -10, 24, 19, 2.5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#B38E5F';
+      ctx.beginPath();
+      ctx.moveTo(-12, -10);
+      ctx.lineTo(12, -10);
+      ctx.lineTo(10, -2);
+      ctx.lineTo(-10, -2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#D4655A';
+      ctx.beginPath();
+      ctx.arc(0, -1, 3.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#6E2B25';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, 2.3);
+      ctx.lineTo(0, 6.5);
+      ctx.stroke();
+      break;
+    }
+    case 'ball_basket': {
+      // Steel-mesh PE ball basket with basketball, volleyball, and soccer ball peeking out
+      ctx.fillStyle = '#E08B3E';
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.arc(-6, -8, 5.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#F7F2E7';
+      ctx.beginPath();
+      ctx.arc(6, -8, 5.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#3B6DA6';
+      ctx.fillRect(3.5, -9, 5, 1.8);
+      ctx.fillStyle = '#F5F5F0';
+      ctx.beginPath();
+      ctx.arc(0, -10.5, 5.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#262E3D';
+      ctx.beginPath();
+      ctx.arc(0, -10.5, 1.9, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Wire basket body
+      ctx.fillStyle = 'rgba(75, 102, 128, 0.72)';
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(-12.5, -6);
+      ctx.lineTo(12.5, -6);
+      ctx.lineTo(10, 9.5);
+      ctx.lineTo(-10, 9.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(235, 243, 247, 0.65)';
+      ctx.lineWidth = 1;
+      for (let gx = -6; gx <= 6; gx += 6) {
+        ctx.beginPath();
+        ctx.moveTo(gx, -5.5);
+        ctx.lineTo(gx * 0.8, 9);
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.moveTo(-11, 1.5);
+      ctx.lineTo(11, 1.5);
+      ctx.stroke();
+      break;
+    }
     case 'tray': {
       ctx.fillStyle = '#5B82A6';
       ctx.strokeStyle = outline;
@@ -1189,6 +1582,29 @@ function drawCarriedItem(
         ctx.fillRect(i * 7 - 2, -6, 4, 6);
         ctx.strokeRect(i * 7 - 2.5, -11, 5, 11);
       }
+      break;
+    }
+    case 'reagent_case': {
+      // Silver aluminum transport case with dark latches, hazard stripe & visible colored vials
+      ctx.fillStyle = '#C8D0D6';
+      ctx.strokeStyle = outline;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.roundRect(-13, -10, 26, 18, 2.5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#2A343D';
+      ctx.fillRect(-10, -7, 20, 6);
+      const vColors = ['#5B82A6', '#F5CE52', '#D4655A', '#6BA38D'];
+      vColors.forEach((vc, idx) => {
+        ctx.fillStyle = vc;
+        ctx.fillRect(-8 + idx * 4.5, -6, 3, 4.5);
+      });
+      ctx.fillStyle = '#F5CE52';
+      ctx.fillRect(-12, 2, 24, 2.4);
+      ctx.fillStyle = '#4B5563';
+      ctx.fillRect(-9, 4.5, 4, 3);
+      ctx.fillRect(5, 4.5, 4, 3);
       break;
     }
     case 'book_bundle': {

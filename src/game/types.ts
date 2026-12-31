@@ -36,7 +36,17 @@ export type CarryVisualId =
   | 'book_bundle'
   | 'paint_kit'
   | 'lantern'
-  | 'clipboard';
+  | 'clipboard'
+  | 'exam_bag'
+  | 'reagent_case'
+  | 'ball_basket'
+  | 'archive_box'
+  | 'mic_reel'
+  | 'swim_basket'
+  | 'instrument_case'
+  | 'film_case'
+  | 'art_crate'
+  | 'book_cart';
 
 export interface TaskZone {
   id: string;

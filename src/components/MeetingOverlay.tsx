@@ -36,6 +36,7 @@ interface Props {
   onCastVote: (targetId: string) => void;
   onSendChat: (text: string, ghostOnly?: boolean) => void;
   onDebugSetMeeting5s?: () => void;
+  geminiNotice?: string | null;
 }
 
 export const MeetingOverlay: React.FC<Props> = ({
@@ -53,6 +54,7 @@ export const MeetingOverlay: React.FC<Props> = ({
   onCastVote,
   onSendChat,
   onDebugSetMeeting5s,
+  geminiNotice,
 }) => {
   const [draft, setDraft] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null); // playerId or 'skip'
@@ -61,6 +63,7 @@ export const MeetingOverlay: React.FC<Props> = ({
   const [voteBannerVisible, setVoteBannerVisible] = useState(false);
   const prevPhaseRef = useRef(meeting.phase);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Smooth drift-free display ticker computing remaining time from host's phaseEndAt
   useEffect(() => {
@@ -89,6 +92,11 @@ export const MeetingOverlay: React.FC<Props> = ({
     () => filterVisibleChat(chat, localAlive).slice(-36),
     [chat, localAlive]
   );
+
+  useEffect(() => {
+    const el = chatScrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [visibleChat.length]);
 
   const myVote = meeting.votes[localPlayerId];
   const canVoteNow = localAlive && meeting.phase === 'voting' && !myVote && remainingSec > 0;
@@ -574,8 +582,19 @@ export const MeetingOverlay: React.FC<Props> = ({
               <span>{localAlive ? '議論チャット' : '幽霊チャット（生存者には非表示）'}</span>
               {!localAlive && <Ghost className="h-3.5 w-3.5 text-[#9bb4d4]" />}
             </div>
+            {geminiNotice && (
+              <div
+                data-testid="gemini-notice-banner"
+                className="mx-2.5 mt-2 rounded-md border border-[#d4655a]/50 bg-[#5c2520]/70 px-2.5 py-1.5 text-[10.5px] leading-snug text-[#f9dfd9]"
+              >
+                {geminiNotice}
+              </div>
+            )}
 
-            <div className="flex-1 overflow-y-auto px-3 py-2 flex flex-col gap-1.5 min-h-0">
+            <div
+              ref={chatScrollRef}
+              className="flex-1 overflow-y-auto px-3 py-2 flex flex-col gap-1.5 min-h-0"
+            >
               {visibleChat.length === 0 ? (
                 <div className="text-[11px] text-[#f1efea]/40 text-center py-4">
                   まだ発言はありません

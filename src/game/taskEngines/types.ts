@@ -22,7 +22,10 @@ export type TaskSfxName =
   | 'can_drop'
   | 'pin_pop'
   | 'wave_ping'
-  | 'paper_rip';
+  | 'paper_rip'
+  | 'piano_note'
+  | 'barcode_beep'
+  | 'warn_alarm';
 
 export interface TaskMountContext {
   taskId: string;

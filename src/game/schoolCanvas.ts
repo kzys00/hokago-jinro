@@ -10,9 +10,20 @@ import {
   TaskZone,
 } from './types';
 import { getEligibleTasksForMap, getTaskById } from './taskRegistry';
+import { REAGENT_SLOW_SPEED_MUL, ReagentSwayState, stepReagentSway } from './map2TasksLogic';
+import { schoolAudio } from './audio';
 import { PALETTE } from './palette';
 import { CachedPatterns, buildCachedPatterns } from './textures';
 import { drawStudentCharacter } from './characterRenderer';
+import {
+  BOT_VISION_RADIUS_BLACKOUT,
+  BOT_VISION_RADIUS_NORMAL,
+  BotMemory,
+  ObservedActor,
+  createBotMemory,
+  decayBotSuspicions,
+  recordBotObservation,
+} from './botPerception';
 import {
   BASE_MOVE_SPEED,
   KinematicState,
@@ -111,6 +122,7 @@ export interface SchoolCanvasCallbacks {
   onBotSabotage?: (sabotageId: SabotageId) => void;
   onBotRepair?: (botId: string, sabotageId: SabotageId) => void;
   onBotPhoto?: (photographerId: string, capture: CapturedEvidenceResult) => void;
+  onCarrySwayChange?: (state: { active: boolean; pct: number; slowed: boolean }) => void;
 }
 
 export interface MinimapTaskMarker {
@@ -243,6 +255,11 @@ export class SchoolWorldRenderer {
   private botReportCooldown = 0;
   private botPhotoCooldown = 14;
   private botPhotoCount = 0;
+  private botMemories = new Map<string, BotMemory>();
+  private botObserveTimer = 0;
+  private reagentSway: ReagentSwayState = { pct: 0, slowTimerSec: 0, warned: false };
+  private lastSwayReportMs = 0;
+  private swayWasActive = false;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -508,6 +525,48 @@ export class SchoolWorldRenderer {
       this.currentRoomId = room.id;
       this.callbacks.onRoomChange?.(room);
     }
+  }
+
+  /** Returns a snapshot clone of every CPU's private first-person LOS memory. */
+  public getBotMemories(): Record<string, BotMemory> {
+    const out: Record<string, BotMemory> = {};
+    for (const [id, mem] of this.botMemories.entries()) {
+      out[id] = {
+        botId: mem.botId,
+        currentRoomId: mem.currentRoomId,
+        currentRoomName: mem.currentRoomName,
+        recentRooms: mem.recentRooms.map((r) => ({ ...r })),
+        sightings: mem.sightings.map((s) => ({ ...s })),
+        bodiesSeen: mem.bodiesSeen.map((b) => ({
+          ...b,
+          witnessedNear: b.witnessedNear.map((w) => ({ ...w })),
+        })),
+        suspicions: Object.fromEntries(
+          Object.entries(mem.suspicions).map(([k, v]) => [
+            k,
+            { playerId: v.playerId, score: v.score, reasons: [...v.reasons] },
+          ])
+        ),
+        heardClaims: mem.heardClaims.map((c) => ({
+          ...c,
+          mentionedIds: [...c.mentionedIds],
+        })),
+      };
+    }
+    return out;
+  }
+
+  /** Softly decays old bot suspicions after a meeting finishes. */
+  public decayBotMemoriesAfterMeeting() {
+    for (const mem of this.botMemories.values()) {
+      decayBotSuspicions(mem, 0.65);
+    }
+  }
+
+  /** Clears all CPU observation memories at the start of a new match. */
+  public resetBotMemories() {
+    this.botMemories.clear();
+    this.botObserveTimer = 0;
   }
 
   private getActiveLockedDoorIds(): Set<string> {
@@ -992,7 +1051,36 @@ export class SchoolWorldRenderer {
     const prevMoving = this.localKin.moving;
     // Ghosts float smoothly through ALL walls and locked doors!
     const colliders = lp.alive ? this.getEffectiveColliders() : [];
-    const carryMul = lp.alive && lp.carryingTaskId ? 0.92 : 1.0;
+    const isCarryingReagents = lp.alive && lp.carryingTaskId === 'm2_carry_reagents';
+    if (isCarryingReagents) {
+      const nextSway = stepReagentSway(this.reagentSway, this.localKin.speedRatio, dt);
+      if (nextSway.warned) {
+        schoolAudio.playTaskSfx('warn_alarm');
+        this.shakeTimer = 0.25;
+        this.shakeMag = 5;
+      }
+      this.reagentSway = nextSway;
+      this.swayWasActive = true;
+      if (ts - this.lastSwayReportMs >= 80 || nextSway.warned) {
+        this.lastSwayReportMs = ts;
+        this.callbacks.onCarrySwayChange?.({
+          active: true,
+          pct: Math.round(nextSway.pct),
+          slowed: nextSway.slowTimerSec > 0,
+        });
+      }
+    } else if (this.swayWasActive) {
+      this.swayWasActive = false;
+      this.reagentSway = { pct: 0, slowTimerSec: 0, warned: false };
+      this.callbacks.onCarrySwayChange?.({ active: false, pct: 0, slowed: false });
+    }
+
+    const carryMul =
+      lp.alive && lp.carryingTaskId
+        ? isCarryingReagents && this.reagentSway.slowTimerSec > 0
+          ? REAGENT_SLOW_SPEED_MUL
+          : 0.92
+        : 1.0;
     const speed = (lp.alive ? BASE_MOVE_SPEED * 1.06 : BASE_MOVE_SPEED * 1.24) * carryMul;
 
     this.localKin = stepMovement(this.localKin, input, dt, SCHOOL_BOUNDS, colliders, speed);
@@ -1053,6 +1141,28 @@ export class SchoolWorldRenderer {
 
     if (this.botReportCooldown > 0) this.botReportCooldown = Math.max(0, this.botReportCooldown - dt);
     if (this.botPhotoCooldown > 0) this.botPhotoCooldown = Math.max(0, this.botPhotoCooldown - dt);
+    this.botObserveTimer += dt;
+    const shouldSamplePov = this.botObserveTimer >= 0.4;
+    if (shouldSamplePov) this.botObserveTimer = 0;
+    const povSegs = shouldSamplePov ? this.getEffectiveVisionSegments() : [];
+    const botVisionR =
+      this.snap.sabotage?.id === 'blackout'
+        ? BOT_VISION_RADIUS_BLACKOUT
+        : BOT_VISION_RADIUS_NORMAL;
+    const observedActors: ObservedActor[] = shouldSamplePov
+      ? this.snap.players.map((pl) => {
+          const pos = this.getLivePlayerPosition(pl);
+          const bAgent = this.bots.get(pl.id);
+          return {
+            id: pl.id,
+            name: pl.name,
+            x: pos.x,
+            y: pos.y,
+            alive: pl.alive,
+            moving: bAgent ? bAgent.kin.moving : pl.id === this.snap.localPlayerId ? this.localKin.moving : pl.moving,
+          };
+        })
+      : [];
 
     for (const bot of this.bots.values()) {
       const pState = playerById.get(bot.id);
@@ -1131,6 +1241,28 @@ export class SchoolWorldRenderer {
             this.assignNextBotPath(bot);
           }
         }
+      }
+
+      // ── Strict First-Person POV Observation Sampling (zero omniscience!) ──
+      if (shouldSamplePov) {
+        let mem = this.botMemories.get(bot.id);
+        const curRoom = getRoomAt(bot.kin.x, bot.kin.y);
+        if (!mem) {
+          mem = createBotMemory(bot.id, curRoom.id, curRoom.name);
+          this.botMemories.set(bot.id, mem);
+        }
+        recordBotObservation(
+          mem,
+          bot.kin.x,
+          bot.kin.y,
+          botVisionR,
+          this.elapsed,
+          curRoom,
+          observedActors,
+          this.snap.bodies,
+          povSegs,
+          (rx, ry) => getRoomAt(rx, ry)
+        );
       }
 
       // ── Solo AI Behaviors (Prankster kills / sabotages & Living body reports) ──
@@ -2099,16 +2231,13 @@ export class SchoolWorldRenderer {
             ctx.restore();
           }
           ctx.save();
-          if (isGhostDraw) {
-            ctx.globalAlpha = 0.52;
-          }
           const botCarryId = !isLocal && p.isBot ? this.bots.get(p.id)?.carryingTaskId : null;
           const activeCarryId = p.carryingTaskId ?? botCarryId ?? null;
           const carryingVisual: CarryVisualId | null =
             p.alive && activeCarryId
               ? getTaskById(activeCarryId)?.carryVisual ?? 'box'
               : null;
-          drawStudentCharacter(ctx, drawX, drawY - (isGhostDraw ? 10 + Math.sin(this.elapsed * 3.5 + i) * 4 : 0), {
+          drawStudentCharacter(ctx, drawX, drawY - (isGhostDraw ? 14 + Math.sin(this.elapsed * 3.1 + i) * 5.5 : 0), {
             appearance: p.appearance,
             facing,
             moving,
@@ -2121,7 +2250,8 @@ export class SchoolWorldRenderer {
             scale: 1,
             showRing: true,
             showShadow: !isGhostDraw,
-            nameLabel: isAllyPrankster ? `★ ${p.name}` : isGhostDraw ? `${p.name} (幽霊)` : p.name,
+            isGhost: isGhostDraw,
+            nameLabel: isAllyPrankster ? `★ ${p.name}` : p.name,
             isHost: p.isHost,
             bubbleText: p.bubbleText,
             bubbleActive: Boolean(p.bubbleText && p.bubbleUntil && p.bubbleUntil > now),
