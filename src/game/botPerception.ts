@@ -274,9 +274,18 @@ export function recordBotHeardChat(
   }
 
   const hasSuspiciousTone = SUSPICION_KEYWORDS.some((kw) => text.includes(kw));
+  const hasVouchTone = ['一緒', '白', '安全', '大丈夫', '信じ'].some((kw) => text.includes(kw));
   if (hasSuspiciousTone && mentionedIds.length > 0) {
     for (const targetId of mentionedIds) {
       addSuspicion(memory, targetId, 12, `${speakerName}が言及`);
+    }
+  } else if (hasVouchTone && mentionedIds.length > 0) {
+    for (const targetId of mentionedIds) {
+      const entry = memory.suspicions[targetId];
+      if (entry) {
+        entry.score = Math.max(0, entry.score - 10);
+        if (entry.score < 5) delete memory.suspicions[targetId];
+      }
     }
   }
 

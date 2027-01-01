@@ -1,5 +1,5 @@
 import Peer, { DataConnection } from 'peerjs';
-import { NetMessage, PhotoEvidence, PhotoMeta, PlayerAppearance, PublicSyncState } from './types';
+import { BotSyncEntry, NetMessage, PhotoEvidence, PhotoMeta, PlayerAppearance, PublicSyncState } from './types';
 import {
   generateRoomCode,
   isValidRoomCode,
@@ -221,6 +221,41 @@ export class PeerNetwork {
     }
   }
 
+  /**
+   * Broadcasts per-recipient filtered public state so private messages
+   * (such as ghostOnly chat) are stripped from the wire for living peers.
+   */
+  public broadcastStateFiltered(
+    state: PublicSyncState,
+    filterForPeer: (peerId: string, base: PublicSyncState) => PublicSyncState
+  ) {
+    if (!this.isHost || this.isSolo) return;
+    for (const [peerId, conn] of this.clientConns.entries()) {
+      if (!conn.open) continue;
+      try {
+        const tailored = filterForPeer(peerId, state);
+        conn.send({ type: 'state_sync', state: tailored } satisfies NetMessage);
+      } catch {
+        // ignore transient send error
+      }
+    }
+  }
+
+  /** Broadcast lightweight CPU positions to online room clients (~8Hz). */
+  public broadcastBotsSync(bots: BotSyncEntry[]) {
+    if (!this.isHost || this.isSolo || bots.length === 0) return;
+    const packet: NetMessage = { type: 'bots_sync', bots };
+    for (const conn of this.clientConns.values()) {
+      if (conn.open) {
+        try {
+          conn.send(packet);
+        } catch {
+          // ignore transient send error
+        }
+      }
+    }
+  }
+
   public sendToClient(peerId: string, msg: NetMessage) {
     if (!this.isHost || this.isSolo) return;
     const conn = this.clientConns.get(peerId);
@@ -316,6 +351,10 @@ export class PeerNetwork {
       if (buf.receivedCount === buf.totalChunks) {
         this.photoBuffers.delete(msg.transferId);
         const dataUrl = buf.chunks.join('');
+        // Security: accept only valid base64 JPEG/PNG evidence images.
+        if (!/^data:image\/(jpeg|jpg|png);base64,/i.test(dataUrl)) {
+          return true;
+        }
         const photo: PhotoEvidence = {
           ...buf.meta,
           dataUrl,

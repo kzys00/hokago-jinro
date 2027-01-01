@@ -61,6 +61,7 @@ export const MeetingOverlay: React.FC<Props> = ({
   const [debugOpen, setDebugOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [voteBannerVisible, setVoteBannerVisible] = useState(false);
+  const [cutIn, setCutIn] = useState<{ kind: 'report' | 'emergency' | 'eject'; title: string; sub: string } | null>(null);
   const prevPhaseRef = useRef(meeting.phase);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
@@ -72,17 +73,41 @@ export const MeetingOverlay: React.FC<Props> = ({
     return () => window.clearInterval(id);
   }, [meeting.phase, meeting.phaseEndAt]);
 
-  // Brief "投票タイム開始！" banner when discussion transitions to voting
+  // Brief cut-in banner for Emergency Meeting / Body Report / Ejection & 100-sheet Reflection
   useEffect(() => {
-    if (prevPhaseRef.current !== 'voting' && meeting.phase === 'voting') {
+    let t: number | null = null;
+    if (meeting.phase === 'intro') {
+      setCutIn(
+        meeting.reason === 'report'
+          ? {
+              kind: 'report',
+              title: 'イタズラ現場を発見！',
+              sub: `${meeting.reportedRoomName ?? '校内'} · ${meeting.reportedVictimName ?? '生徒'}`,
+            }
+          : {
+              kind: 'emergency',
+              title: '緊急会議 招集！',
+              sub: `${meeting.callerName} が校内チャイムを鳴らした`,
+            }
+      );
+      t = window.setTimeout(() => setCutIn(null), 1900);
+    } else if (prevPhaseRef.current !== 'voting' && meeting.phase === 'voting') {
       setSelectedId(null);
       setVoteBannerVisible(true);
-      const t = window.setTimeout(() => setVoteBannerVisible(false), 2600);
-      prevPhaseRef.current = meeting.phase;
-      return () => window.clearTimeout(t);
+      t = window.setTimeout(() => setVoteBannerVisible(false), 2600);
+    } else if (prevPhaseRef.current !== 'tally' && meeting.phase === 'tally') {
+      setCutIn({
+        kind: 'eject',
+        title: meeting.ejectedName ? '反省文100枚…！' : '今回は見送り',
+        sub: meeting.tallySummary,
+      });
+      t = window.setTimeout(() => setCutIn(null), 1950);
     }
     prevPhaseRef.current = meeting.phase;
-  }, [meeting.phase]);
+    return () => {
+      if (t !== null) window.clearTimeout(t);
+    };
+  }, [meeting.phase, meeting.reason, meeting.reportedRoomName, meeting.reportedVictimName, meeting.callerName, meeting.ejectedName, meeting.tallySummary]);
 
   const remainingSec = remainingSecFromEnd(meeting.phaseEndAt, nowMs);
   const totalSec = Math.max(1, meeting.phaseTotalSec || 1);
@@ -165,6 +190,27 @@ export const MeetingOverlay: React.FC<Props> = ({
       data-testid="meeting-overlay"
       className="fixed inset-0 z-40 flex items-center justify-center bg-[#0c111a]/86 backdrop-blur-md p-2 sm:p-4"
     >
+      {cutIn && (
+        <div
+          data-testid="meeting-cutin-banner"
+          className="pointer-events-none fixed inset-0 z-[55] flex items-center justify-center bg-[#0c111a]/48 px-4"
+        >
+          <div
+            className={`anim-cutin max-w-lg w-full rounded-2xl border-2 px-6 py-5 text-center shadow-[0_24px_60px_rgba(0,0,0,0.65)] ${
+              cutIn.kind === 'report'
+                ? 'border-[#f08b7e] bg-[#5c1f1c]/95 text-[#fff1ed]'
+                : cutIn.kind === 'emergency'
+                ? 'border-[#f5ce52] bg-[#4b3812]/95 text-[#fff8e1]'
+                : 'border-[#9bb4d4] bg-[#1a2434]/95 text-[#eef4fc]'
+            }`}
+          >
+            <div className="text-2xl sm:text-3xl font-black tracking-widest drop-shadow">
+              {cutIn.title}
+            </div>
+            <div className="mt-1.5 text-xs sm:text-sm font-bold opacity-90">{cutIn.sub}</div>
+          </div>
+        </div>
+      )}
       <div className="glass-panel flex flex-col w-full max-w-6xl max-h-[96vh] rounded-2xl border border-[#f1efea]/18 shadow-2xl overflow-hidden anim-pop">
         {/* HEADER */}
         <div

@@ -11,10 +11,11 @@ import {
   Send,
   Shirt,
   SlidersHorizontal,
-  Volume2,
-  VolumeX,
+  UserMinus,
+  UserPlus,
   X,
 } from 'lucide-react';
+import { SoundControl } from './SoundControl';
 import {
   ChatMessage,
   CpuDifficulty,
@@ -56,6 +57,8 @@ interface Props {
   onStartCountdown: () => void;
   onCancelCountdown: () => void;
   onQuickEnterSchool?: () => void;
+  onAddCpu?: (count?: number) => void;
+  onRemoveCpu?: () => void;
   onSendChat: (text: string) => void;
   onLeave: () => void;
 }
@@ -120,6 +123,8 @@ export const LobbyHUD: React.FC<Props> = ({
   onStartCountdown,
   onCancelCountdown,
   onQuickEnterSchool,
+  onAddCpu,
+  onRemoveCpu,
   onSendChat,
   onLeave,
 }) => {
@@ -175,14 +180,7 @@ export const LobbyHUD: React.FC<Props> = ({
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={onToggleMute}
-          aria-label={muted ? 'サウンドオン' : 'ミュート'}
-          className="glass-panel h-10 w-10 rounded-md flex items-center justify-center text-[#f1efea] hover:bg-[#222c3f] transition-colors cursor-pointer"
-        >
-          {muted ? <VolumeX className="h-4 w-4 text-[#d4655a]" /> : <Volume2 className="h-4 w-4 text-[#f5ce52]" />}
-        </button>
+        <SoundControl compact onMutedChange={(m) => { if (m !== muted) onToggleMute(); }} />
 
         <button
           type="button"
@@ -213,11 +211,53 @@ export const LobbyHUD: React.FC<Props> = ({
                   className="inline-block h-2 w-2 rounded-full shrink-0"
                   style={{ backgroundColor: p.appearance.color }}
                 />
-                <span className="max-w-[76px] sm:max-w-[84px] truncate">{p.name}</span>
+                <span className="max-w-[70px] sm:max-w-[78px] truncate">{p.name}</span>
+                {p.isBot && (
+                  <span className="rounded bg-[#6ba38d]/28 px-1 text-[9px] font-bold leading-tight text-[#b7e4cf]">
+                    AI
+                  </span>
+                )}
                 {p.isHost && <Crown className="h-3 w-3 text-[#f5ce52]" />}
               </span>
             ))}
           </div>
+          {!isSolo && isHost && onAddCpu && onRemoveCpu && (() => {
+            const botCount = players.filter((p) => p.isBot).length;
+            const remaining = Math.max(0, rules.maxPlayers - players.length);
+            return (
+              <div className="mt-2 pt-1.5 border-t border-[#f1efea]/12 flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="btn-add-cpu"
+                  disabled={remaining <= 0}
+                  onClick={() => onAddCpu(1)}
+                  className="flex-1 inline-flex items-center justify-center gap-1 rounded bg-[#6ba38d]/25 hover:bg-[#6ba38d]/40 border border-[#6ba38d]/50 px-2 py-1 text-[10.5px] font-bold text-[#e6f7ef] disabled:opacity-35 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <UserPlus className="h-3 w-3" />
+                  +CPU
+                </button>
+                <button
+                  type="button"
+                  data-testid="btn-fill-cpu"
+                  disabled={remaining <= 0}
+                  onClick={() => onAddCpu(remaining)}
+                  className="inline-flex items-center justify-center rounded bg-[#f5ce52]/20 hover:bg-[#f5ce52]/35 border border-[#f5ce52]/45 px-2 py-1 text-[10.5px] font-bold text-[#f5ce52] disabled:opacity-35 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  満員
+                </button>
+                <button
+                  type="button"
+                  data-testid="btn-remove-cpu"
+                  disabled={botCount <= 0}
+                  onClick={onRemoveCpu}
+                  className="inline-flex items-center justify-center gap-0.5 rounded bg-white/8 hover:bg-[#d4655a]/35 border border-[#f1efea]/20 px-2 py-1 text-[10.5px] font-bold text-[#f1efea]/90 disabled:opacity-35 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <UserMinus className="h-3 w-3" />
+                  -CPU
+                </button>
+              </div>
+            );
+          })()}
         </div>
 
         <div className="glass-panel rounded-md overflow-hidden">

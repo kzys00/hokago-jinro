@@ -16,13 +16,12 @@ import {
   Radio,
   Settings,
   Shirt,
-  Volume2,
-  VolumeX,
   Wind,
   Wrench,
   X,
   ZapOff,
 } from 'lucide-react';
+import { SoundControl } from './SoundControl';
 import {
   MapId,
   PhotoEvidence,
@@ -463,14 +462,7 @@ export const PlayingHUD: React.FC<Props> = ({
             <span className="hidden sm:inline">着替え</span>
           </button>
 
-          <button
-            type="button"
-            onClick={onToggleMute}
-            aria-label={muted ? 'サウンドオン' : 'ミュート'}
-            className="glass-panel h-9 w-9 sm:h-10 sm:w-10 rounded-md flex items-center justify-center text-[#f1efea] hover:bg-[#222c3f] transition-colors cursor-pointer"
-          >
-            {muted ? <VolumeX className="h-4 w-4 text-[#d4655a]" /> : <Volume2 className="h-4 w-4 text-[#f5ce52]" />}
-          </button>
+          <SoundControl compact onMutedChange={(m) => { if (m !== muted) onToggleMute(); }} />
 
           <button
             type="button"

@@ -40,12 +40,26 @@ import {
 } from './game/gameLogic';
 import {
   BotMemory,
-  chooseBotVoteFromMemory,
   createBotMemory,
   recordBotHeardChat,
   summarizeBotMemoryForPrompt,
 } from './game/botPerception';
-import { requestCpuDiscuss, requestCpuVote } from './game/cpuGeminiClient';
+import {
+  DiscussionQueueItem,
+  buildDiscussionQueue,
+  chooseWeightedBotVote,
+  generateFallbackDiscussLine,
+  generateFallbackLobbyLine,
+  generateVotingRemark,
+  planDiscussionWave,
+  summarizePhotosForPrompt,
+} from './game/aiDiscussion';
+import {
+  isGeminiCoolingDown,
+  requestCpuDiscuss,
+  requestCpuLobbyReply,
+  requestCpuVote,
+} from './game/cpuGeminiClient';
 import {
   CPU_PERSONALITIES,
   assignRoles,
@@ -91,6 +105,13 @@ function makeSystemMessage(text: string): ChatMessage {
     timestamp: Date.now(),
     system: true,
   };
+}
+
+function findLastBotIndex(list: PlayerState[]): number {
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].isBot) return i;
+  }
+  return -1;
 }
 
 /**
@@ -238,10 +259,7 @@ const EMPTY_ACTION_STATE: PlayingActionState = {
 
 function detectInitialTouch(): boolean {
   if (typeof window === 'undefined') return false;
-  return (
-    window.matchMedia?.('(pointer: coarse)').matches ||
-    (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0)
-  );
+  return Boolean(window.matchMedia?.('(pointer: coarse) and (hover: none)').matches);
 }
 
 export function App() {
@@ -252,7 +270,7 @@ export function App() {
   const [customizerOpen, setCustomizerOpen] = useState(false);
   const [isTouchMode, setIsTouchMode] = useState<boolean>(() => detectInitialTouch());
   const [hasMoved, setHasMoved] = useState(false);
-  const [muted, setMuted] = useState(false);
+  const [muted, setMuted] = useState(() => schoolAudio.isMuted());
   const [busy, setBusy] = useState(false);
   const [titleError, setTitleError] = useState<string | null>(null);
   const [hostLost, setHostLost] = useState(false);
@@ -293,6 +311,7 @@ export function App() {
     stage: 'main' | 'pickup' | 'deliver';
     isCommon: boolean;
   } | null>(null);
+  const [juiceFlash, setJuiceFlash] = useState<'task' | 'repair' | null>(null);
   const [actionState, setActionState] = useState<PlayingActionState>(EMPTY_ACTION_STATE);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -339,14 +358,18 @@ export function App() {
   const meetingLastSpeakerIdRef = useRef<string | null>(null);
   const meetingBotDiscussInFlightRef = useRef(false);
   const meetingBotVoteInFlightRef = useRef<Set<string>>(new Set());
+  const meetingBotVoteRemarkCountRef = useRef(0);
   const meetingPendingReplyToPlayerRef = useRef(false);
   const meetingGeminiDisabledRef = useRef(false);
+  const meetingSpokenCountsRef = useRef<Map<string, number>>(new Map());
+  const meetingWaveQueueRef = useRef<DiscussionQueueItem[]>([]);
   const meetingLastTickSecRef = useRef<number>(999);
   const countdownTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const photoToastTimerRef = useRef<number | null>(null);
   const botReplyTimerRef = useRef<number | null>(null);
   const roleBannerTimerRef = useRef<number | null>(null);
+  const juiceFlashTimerRef = useRef<number | null>(null);
   const actionsRef = useRef<{
     kill?: () => void;
     report?: () => void;
@@ -420,12 +443,24 @@ export function App() {
     }
   }, []);
 
+  const triggerJuiceFlash = useCallback((kind: 'task' | 'repair') => {
+    setJuiceFlash(kind);
+    if (juiceFlashTimerRef.current !== null) window.clearTimeout(juiceFlashTimerRef.current);
+    juiceFlashTimerRef.current = window.setTimeout(() => setJuiceFlash(null), 440);
+  }, []);
+
   const commitAndBroadcast = useCallback((next: PublicSyncState) => {
     syncRef.current = next;
     setSyncState(next);
     const net = netRef.current;
     if (net && net.isHost && !net.isSolo) {
-      net.broadcastState(next);
+      // Security: strip ghostOnly chat messages from the wire for living recipients.
+      net.broadcastStateFiltered(next, (peerId, base) => {
+        const peer = base.players.find((p) => p.id === peerId);
+        if (peer && !peer.alive) return base;
+        if (!base.chat.some((m) => m.ghostOnly)) return base;
+        return { ...base, chat: base.chat.filter((m) => !m.ghostOnly) };
+      });
     }
   }, []);
 
@@ -507,6 +542,8 @@ export function App() {
     const onPointerDown = (e: PointerEvent) => {
       if (e.pointerType === 'touch') {
         setIsTouchMode(true);
+      } else if (e.pointerType === 'mouse') {
+        setIsTouchMode(false);
       }
     };
 
@@ -652,12 +689,13 @@ export function App() {
       setActiveTaskModal(null);
       setPhotoToast(null);
       meetingBotChatCountRef.current = 0;
-      meetingBotChatNextAtRef.current = Date.now() + 2200;
+      meetingBotChatNextAtRef.current = Date.now() + 1400;
       meetingBotVoteScheduleRef.current = {};
       meetingBotMemoriesRef.current = schoolRendererRef.current?.getBotMemories() ?? {};
       meetingLastSpeakerIdRef.current = null;
       meetingBotDiscussInFlightRef.current = false;
       meetingBotVoteInFlightRef.current.clear();
+      meetingBotVoteRemarkCountRef.current = 0;
       meetingPendingReplyToPlayerRef.current = false;
       meetingGeminiDisabledRef.current = false;
       setGeminiNotice(null);
@@ -789,15 +827,22 @@ export function App() {
       if (cur.screen !== 'lobby' && cur.screen !== 'playing' && cur.screen !== 'meeting') return;
 
       if (msg.type === 'join_request' && cur.screen === 'lobby') {
-        if (cur.players.length >= cur.rules.maxPlayers) {
-          netRef.current?.sendToClient(peerId, {
-            type: 'join_reject',
-            reason: '満員のため入室できませんでした。',
-          });
-          return;
+        let basePlayers = cur.players.filter((p) => p.id !== peerId);
+        let replacedBotName: string | null = null;
+        if (basePlayers.length >= cur.rules.maxPlayers) {
+          const botIdx = findLastBotIndex(basePlayers);
+          if (botIdx >= 0) {
+            replacedBotName = basePlayers[botIdx].name;
+            basePlayers = basePlayers.filter((_, i) => i !== botIdx);
+          } else {
+            netRef.current?.sendToClient(peerId, {
+              type: 'join_reject',
+              reason: '満員のため入室できませんでした。',
+            });
+            return;
+          }
         }
         const safeName = msg.name.trim().slice(0, 12) || '転校生';
-        const existing = cur.players.filter((p) => p.id !== peerId);
         const joined: PlayerState = {
           id: peerId,
           name: safeName,
@@ -813,14 +858,17 @@ export function App() {
           connected: true,
         };
         const nextPlayers = layoutPlayersInLobby(
-          [...existing, joined],
+          [...basePlayers, joined],
           editingBoardRef.current,
           localPlayerIdRef.current
         );
+        const sysMsg = replacedBotName
+          ? `${safeName} さんが入室したため、CPU（${replacedBotName}）と交代しました。`
+          : `${safeName} さんが教室に入りました。`;
         const next: PublicSyncState = {
           ...cur,
           players: nextPlayers,
-          chat: [...cur.chat, makeSystemMessage(`${safeName} さんが教室に入りました。`)].slice(-60),
+          chat: [...cur.chat, makeSystemMessage(sysMsg)].slice(-60),
         };
         commitAndBroadcast(next);
         schoolAudio.playTap();
@@ -912,6 +960,21 @@ export function App() {
           : cur.players.map((p) =>
               p.id === peerId ? { ...p, bubbleText: clean, bubbleUntil: until } : p
             );
+        if (!isGhostMsg && cur.meeting?.phase === 'discussion') {
+          const roomNames = SCHOOL_ROOMS.map((r) => r.name);
+          const peerList = cur.players.map((p) => ({ id: p.id, name: p.name }));
+          for (const bot of cur.players) {
+            if (!bot.isBot || !bot.alive) continue;
+            const mem = meetingBotMemoriesRef.current[bot.id] ?? createBotMemory(bot.id);
+            meetingBotMemoriesRef.current[bot.id] = mem;
+            recordBotHeardChat(mem, sender.id, sender.name, clean, peerList, roomNames);
+          }
+          meetingPendingReplyToPlayerRef.current = true;
+          meetingBotChatNextAtRef.current = Math.min(
+            meetingBotChatNextAtRef.current,
+            Date.now() + 700 + Math.random() * 600
+          );
+        }
         commitAndBroadcast({
           ...cur,
           players: nextPlayers,
@@ -920,8 +983,10 @@ export function App() {
         return;
       }
 
-      if (msg.type === 'action_kill') {
-        if (rolesMapRef.current[peerId] === 'prankster') {
+      if (msg.type === 'action_kill' && cur.screen === 'playing') {
+        const killer = cur.players.find((p) => p.id === peerId && p.alive);
+        const target = cur.players.find((p) => p.id === msg.targetId && p.alive && p.id !== peerId);
+        if (killer && target && rolesMapRef.current[peerId] === 'prankster') {
           applyHostKill(peerId, msg.targetId);
         }
         return;
@@ -943,8 +1008,10 @@ export function App() {
       }
 
       if (msg.type === 'action_sabotage' && cur.screen === 'playing') {
-        if (rolesMapRef.current[peerId] === 'prankster' && !cur.sabotage) {
-          schoolAudio.playSabotage();
+        const sabActor = cur.players.find((p) => p.id === peerId && p.alive);
+        if (sabActor && rolesMapRef.current[peerId] === 'prankster' && !cur.sabotage) {
+          if (msg.sabotageId === 'blackout') schoolAudio.playBlackoutDown();
+          else schoolAudio.playSabotage();
           commitAndBroadcast({
             ...cur,
             sabotage: createSabotageState(msg.sabotageId, Date.now(), msg.wing),
@@ -956,6 +1023,7 @@ export function App() {
       if (msg.type === 'action_repair' && cur.screen === 'playing') {
         if (cur.sabotage && cur.sabotage.id === msg.sabotageId) {
           schoolAudio.playRepair();
+          triggerJuiceFlash('repair');
           commitAndBroadcast({ ...cur, sabotage: null });
         }
         return;
@@ -972,6 +1040,10 @@ export function App() {
         if (!canAcceptMeetingVote(cur.meeting, voter, Date.now())) {
           return;
         }
+        const validTarget =
+          msg.targetId === 'skip' ||
+          cur.players.some((p) => p.id === msg.targetId && p.alive);
+        if (!validTarget) return;
         const mt = cur.meeting!;
         const nextVotes = { ...mt.votes, [peerId]: msg.targetId };
         const allDone = areAllLivingVotersDone(cur.players, nextVotes);
@@ -1036,6 +1108,10 @@ export function App() {
       }
       return;
     }
+    if (msg.type === 'bots_sync') {
+      schoolRendererRef.current?.applyRemoteBotsSync(msg.bots);
+      return;
+    }
     if (msg.type === 'join_reject') {
       setTitleError(msg.reason);
       schoolAudio.playError();
@@ -1066,19 +1142,49 @@ export function App() {
       const cur = syncRef.current;
       const leaving = cur.players.find((p) => p.id === peerId);
       if (!leaving) return;
-      const remaining = layoutPlayersInLobby(
-        cur.players.filter((p) => p.id !== peerId),
-        editingBoardRef.current,
-        localPlayerIdRef.current
+
+      if (cur.screen === 'lobby') {
+        const remaining = layoutPlayersInLobby(
+          cur.players.filter((p) => p.id !== peerId),
+          editingBoardRef.current,
+          localPlayerIdRef.current
+        );
+        commitAndBroadcast({
+          ...cur,
+          players: remaining,
+          chat: [...cur.chat, makeSystemMessage(`${leaving.name} さんが退出しました。`)].slice(-60),
+        });
+        return;
+      }
+
+      // Mid-match disconnect: NEVER relocate living players! Exclude cleanly from alive counts & votes.
+      const updatedPlayers = cur.players.map((p) =>
+        p.id === peerId
+          ? { ...p, connected: false, alive: false, moving: false, carryingTaskId: null }
+          : p
       );
-      const next: PublicSyncState = {
+      const nextBase: PublicSyncState = {
         ...cur,
-        players: remaining,
-        chat: [...cur.chat, makeSystemMessage(`${leaving.name} さんが退出しました。`)].slice(-50),
+        players: updatedPlayers,
+        chat: [...cur.chat, makeSystemMessage(`${leaving.name} さんが切断したため除外されました。`)].slice(-60),
       };
-      commitAndBroadcast(next);
+
+      if (cur.screen === 'playing') {
+        const win = evaluateWinCondition(
+          updatedPlayers,
+          rolesMapRef.current,
+          cur.sabotage,
+          cur.tasksCompleted,
+          cur.tasksTotal
+        );
+        if (win) {
+          finalizeGameOver(nextBase, win);
+          return;
+        }
+      }
+      commitAndBroadcast(nextBase);
     },
-    [commitAndBroadcast]
+    [commitAndBroadcast, finalizeGameOver]
   );
 
   // Initialize PeerNetwork once
@@ -1186,6 +1292,7 @@ export function App() {
         inVentId: inVentIdRef.current,
         pausedInput: customizerOpen || mapExpanded || Boolean(activeTaskModal) || syncState.screen !== 'playing',
         isSolo: syncState.isSolo,
+        isHostAuthority: netRef.current?.isHost ?? syncState.isSolo,
         taskAssignments: myTasksRef.current,
       },
       {
@@ -1193,6 +1300,9 @@ export function App() {
         onLocalMove: handleLocalMove,
         onRoomChange: (room) => setCurrentRoomName(room.name),
         onCarrySwayChange: (st) => setCarrySway(st),
+        onHostBotsSync: (bots) => {
+          netRef.current?.broadcastBotsSync(bots);
+        },
         onBotKill: (killerId, victimId, x, y, roomId, roomName) => {
           applyHostKill(killerId, victimId, x, y, roomId, roomName);
         },
@@ -1266,6 +1376,7 @@ export function App() {
       inVentId,
       pausedInput: customizerOpen || mapExpanded || Boolean(activeTaskModal) || syncState.screen !== 'playing',
       isSolo: syncState.isSolo,
+      isHostAuthority: netRef.current?.isHost ?? syncState.isSolo,
       taskAssignments: myTasks,
     });
   }, [
@@ -1515,6 +1626,74 @@ export function App() {
     [commitAndBroadcast]
   );
 
+  const handleAddCpu = useCallback(
+    (count = 1) => {
+      const net = netRef.current;
+      const cur = syncRef.current;
+      if (!net || !net.isHost || cur.screen !== 'lobby' || cur.isSolo) return;
+      const slots = Math.max(0, cur.rules.maxPlayers - cur.players.length);
+      const toAdd = Math.min(Math.max(1, count), slots);
+      if (toAdd <= 0) return;
+
+      const usedIds = new Set(cur.players.map((p) => p.id));
+      const pool = CPU_PERSONALITIES.filter((c) => !usedIds.has(c.id));
+      if (pool.length === 0) return;
+
+      const added: PlayerState[] = pool.slice(0, toAdd).map((cpu) => ({
+        id: cpu.id,
+        name: cpu.name,
+        isHost: false,
+        isBot: true,
+        toneLabel: cpu.toneLabel,
+        appearance: cpu.appearance,
+        x: 740,
+        y: 540,
+        facing: 1,
+        moving: false,
+        editingBoard: false,
+        alive: true,
+        connected: true,
+      }));
+
+      const nextPlayers = layoutPlayersInLobby(
+        [...cur.players, ...added],
+        editingBoardRef.current,
+        localPlayerIdRef.current
+      );
+      const notice =
+        added.length === 1
+          ? `CPU（${added[0].name}）がルームに参加しました。`
+          : `CPUを ${added.length}人 追加しました。`;
+      commitAndBroadcast({
+        ...cur,
+        players: nextPlayers,
+        chat: [...cur.chat, makeSystemMessage(notice)].slice(-60),
+      });
+      schoolAudio.playTap();
+    },
+    [commitAndBroadcast]
+  );
+
+  const handleRemoveCpu = useCallback(() => {
+    const net = netRef.current;
+    const cur = syncRef.current;
+    if (!net || !net.isHost || cur.screen !== 'lobby' || cur.isSolo) return;
+    const botIdx = findLastBotIndex(cur.players);
+    if (botIdx < 0) return;
+    const removed = cur.players[botIdx];
+    const nextPlayers = layoutPlayersInLobby(
+      cur.players.filter((_, i) => i !== botIdx),
+      editingBoardRef.current,
+      localPlayerIdRef.current
+    );
+    commitAndBroadcast({
+      ...cur,
+      players: nextPlayers,
+      chat: [...cur.chat, makeSystemMessage(`CPU（${removed.name}）を退出させました。`)].slice(-60),
+    });
+    schoolAudio.playTap();
+  }, [commitAndBroadcast]);
+
   const handleUpdateRules = useCallback(
     (nextRaw: LobbyRules) => {
       const net = netRef.current;
@@ -1541,13 +1720,108 @@ export function App() {
             !editingBoardRef.current
           );
         }
+      } else if (players.length > rules.maxPlayers) {
+        // Trim excess CPUs first when lowering maxPlayers in an online room
+        const trimmed = [...players];
+        while (trimmed.length > rules.maxPlayers) {
+          const bIdx = findLastBotIndex(trimmed);
+          if (bIdx < 0) break;
+          trimmed.splice(bIdx, 1);
+        }
+        players = layoutPlayersInLobby(
+          trimmed,
+          editingBoardRef.current,
+          localPlayerIdRef.current
+        );
       }
 
+      const prevRules = cur.rules;
       commitAndBroadcast({
         ...cur,
         rules,
         players,
       });
+
+      // Debounced cooperative CPU reaction on rule changes (works in BOTH solo and online rooms with bots)
+      if (cur.screen === 'lobby') {
+        const changes: string[] = [];
+        if (prevRules.maxPlayers !== rules.maxPlayers) changes.push(`人数${rules.maxPlayers}人`);
+        if (prevRules.pranksterCount !== rules.pranksterCount) changes.push(`イタズラ屋${rules.pranksterCount}人`);
+        if (prevRules.mapId !== rules.mapId) changes.push(`マップ変更`);
+        if (prevRules.cpuDifficulty !== rules.cpuDifficulty) {
+          const dl = rules.cpuDifficulty === 'hard' ? 'つよい' : rules.cpuDifficulty === 'easy' ? 'やさしい' : 'ふつう';
+          changes.push(`CPU強さ「${dl}」`);
+        }
+        if (prevRules.discussionSec !== rules.discussionSec) changes.push(`議論${rules.discussionSec}秒`);
+        if (changes.length > 0) {
+          const ruleSummary = changes.slice(0, 2).join('・');
+          const bots = players.filter((p) => p.isBot);
+          if (bots.length > 0) {
+            if (botReplyTimerRef.current !== null) window.clearTimeout(botReplyTimerRef.current);
+            botReplyTimerRef.current = window.setTimeout(() => {
+              const latest = syncRef.current;
+              if (latest.screen !== 'lobby') return;
+              const liveBots = latest.players.filter((p) => p.isBot);
+              if (liveBots.length === 0) return;
+              const responder = liveBots[Math.floor(Math.random() * liveBots.length)];
+              const emitLobbyReply = (text: string) => {
+                const nowState = syncRef.current;
+                if (nowState.screen !== 'lobby') return;
+                const replyUntil = Date.now() + 4500;
+                const botMsg: ChatMessage = {
+                  id: makeMessageId(),
+                  senderId: responder.id,
+                  senderName: responder.name,
+                  senderColor: responder.appearance.color,
+                  text,
+                  timestamp: Date.now(),
+                };
+                commitAndBroadcast({
+                  ...nowState,
+                  players: nowState.players.map((p) =>
+                    p.id === responder.id ? { ...p, bubbleText: text, bubbleUntil: replyUntil } : p
+                  ),
+                  chat: [...nowState.chat, botMsg].slice(-60),
+                });
+              };
+              const fallbackText = generateFallbackLobbyLine({
+                bot: responder,
+                trigger: 'rule_change',
+                ruleSummary,
+                rules: latest.rules,
+              });
+              if (meetingGeminiDisabledRef.current || isGeminiCoolingDown()) {
+                emitLobbyReply(fallbackText);
+                return;
+              }
+              void requestCpuLobbyReply({
+                botId: responder.id,
+                botName: responder.name,
+                toneLabel: responder.toneLabel ?? '丁寧',
+                cpuDifficulty: latest.rules.cpuDifficulty,
+                trigger: 'rule_change',
+                ruleSummary,
+                recentChat: latest.chat.slice(-5).map((m) => ({ senderName: m.senderName, text: m.text })),
+              }).then((res) => {
+                if (res.ok && res.message) {
+                  emitLobbyReply(res.message);
+                } else {
+                  if (
+                    !res.ok &&
+                    (res.status === 503 ||
+                      res.status === 403 ||
+                      res.code === 'GEMINI_KEY_MISSING' ||
+                      res.code === 'API_KEY_INVALID')
+                  ) {
+                    meetingGeminiDisabledRef.current = true;
+                  }
+                  emitLobbyReply(fallbackText);
+                }
+              });
+            }, 1600);
+          }
+        }
+      }
     },
     [commitAndBroadcast]
   );
@@ -1780,35 +2054,71 @@ export function App() {
         chat: [...cur.chat, msg].slice(-50),
       });
 
-      if (cur.isSolo) {
+      if (netRef.current?.isHost ?? cur.isSolo) {
         const bots = cur.players.filter((p) => p.isBot);
         if (bots.length > 0) {
           if (botReplyTimerRef.current !== null) window.clearTimeout(botReplyTimerRef.current);
           botReplyTimerRef.current = window.setTimeout(() => {
             const latest = syncRef.current;
             if (latest.screen !== 'lobby') return;
-            const responder = bots[Math.floor(Math.random() * bots.length)];
-            const pool = SOLO_REPLIES[responder.toneLabel ?? '丁寧'] ?? SOLO_REPLIES['丁寧'];
-            const reply = pool[Math.floor(Math.random() * pool.length)];
-            const replyUntil = Date.now() + 4500;
-            const botMsg: ChatMessage = {
-              id: makeMessageId(),
-              senderId: responder.id,
-              senderName: responder.name,
-              senderColor: responder.appearance.color,
-              text: reply,
-              timestamp: Date.now(),
+            const liveBots = latest.players.filter((p) => p.isBot);
+            if (liveBots.length === 0) return;
+            const responder = liveBots[Math.floor(Math.random() * liveBots.length)];
+            const fallbackText = generateFallbackLobbyLine({
+              bot: responder,
+              trigger: 'chat',
+              playerText: clean,
+              rules: latest.rules,
+            });
+            const emitLobbyReply = (text: string) => {
+              const nowState = syncRef.current;
+              if (nowState.screen !== 'lobby') return;
+              const replyUntil = Date.now() + 4500;
+              const botMsg: ChatMessage = {
+                id: makeMessageId(),
+                senderId: responder.id,
+                senderName: responder.name,
+                senderColor: responder.appearance.color,
+                text,
+                timestamp: Date.now(),
+              };
+              commitAndBroadcast({
+                ...nowState,
+                players: nowState.players.map((p) =>
+                  p.id === responder.id ? { ...p, bubbleText: text, bubbleUntil: replyUntil } : p
+                ),
+                chat: [...nowState.chat, botMsg].slice(-60),
+              });
             };
-            const updated: PublicSyncState = {
-              ...latest,
-              players: latest.players.map((p) =>
-                p.id === responder.id ? { ...p, bubbleText: reply, bubbleUntil: replyUntil } : p
-              ),
-              chat: [...latest.chat, botMsg].slice(-50),
-            };
-            syncRef.current = updated;
-            setSyncState(updated);
-          }, 850);
+            if (meetingGeminiDisabledRef.current || isGeminiCoolingDown()) {
+              emitLobbyReply(fallbackText);
+              return;
+            }
+            void requestCpuLobbyReply({
+              botId: responder.id,
+              botName: responder.name,
+              toneLabel: responder.toneLabel ?? '丁寧',
+              cpuDifficulty: latest.rules.cpuDifficulty,
+              trigger: 'chat',
+              playerText: clean,
+              recentChat: latest.chat.slice(-5).map((m) => ({ senderName: m.senderName, text: m.text })),
+            }).then((res) => {
+              if (res.ok && res.message) {
+                emitLobbyReply(res.message);
+              } else {
+                if (
+                  !res.ok &&
+                  (res.status === 503 ||
+                    res.status === 403 ||
+                    res.code === 'GEMINI_KEY_MISSING' ||
+                    res.code === 'API_KEY_INVALID')
+                ) {
+                  meetingGeminiDisabledRef.current = true;
+                }
+                emitLobbyReply(fallbackText);
+              }
+            });
+          }, 900);
         }
       }
     },
@@ -1999,49 +2309,47 @@ export function App() {
         return;
       }
 
-      // 2. DISCUSSION (votes strictly locked!) -> VOTING (Gemini POV cross-talk!)
+      // 2. DISCUSSION (votes strictly locked!) -> VOTING (20-player cooperative batch queue + Gemini / fallback!)
       if (mt.phase === 'discussion') {
         const wantsReply = meetingPendingReplyToPlayerRef.current;
+        const aliveCount = cur.players.filter((p) => p.alive).length;
+        const maxLinesForSize = Math.min(22, Math.max(10, Math.round(aliveCount * 1.4)));
         const canSpeak =
-          cur.isSolo &&
-          !meetingGeminiDisabledRef.current &&
+          isHostAuth &&
           !meetingBotDiscussInFlightRef.current &&
-          (wantsReply || (meetingBotChatCountRef.current < 8 && now >= meetingBotChatNextAtRef.current));
+          (wantsReply || (meetingBotChatCountRef.current < maxLinesForSize && now >= meetingBotChatNextAtRef.current));
 
         if (canSpeak) {
           const aliveBots = cur.players.filter((p) => p.isBot && p.alive);
           if (aliveBots.length > 0) {
-            const lastSpokeId = meetingLastSpeakerIdRef.current;
-            const latestLine = [...cur.chat].reverse().find((m) => !m.system && !m.ghostOnly);
-            const mentionedBot = latestLine
-              ? aliveBots.find(
-                  (b) => b.id !== latestLine.senderId && latestLine.text.includes(b.name)
-                )
-              : undefined;
-            const reporterBot =
-              meetingBotChatCountRef.current === 0 && mt.reason === 'report'
-                ? aliveBots.find((b) => b.id === mt.callerId)
-                : undefined;
-            const witnessingBots = aliveBots.filter((b) => {
-              const m = meetingBotMemoriesRef.current[b.id];
-              return Boolean(
-                b.id !== lastSpokeId &&
-                  m &&
-                  (m.bodiesSeen.length > 0 || m.sightings.length > 0)
-              );
-            });
-            const nonLastBots = aliveBots.filter((b) => b.id !== lastSpokeId);
-            const botPool = nonLastBots.length > 0 ? nonLastBots : aliveBots;
-            const speaker =
-              reporterBot ??
-              mentionedBot ??
-              (meetingBotChatCountRef.current < 3 && witnessingBots.length > 0
-                ? witnessingBots[Math.floor(Math.random() * witnessingBots.length)]
-                : botPool[Math.floor(Math.random() * botPool.length)]);
+            const memMap = new Map<string, BotMemory>();
+            for (const b of aliveBots) {
+              const m = meetingBotMemoriesRef.current[b.id] ?? createBotMemory(b.id);
+              meetingBotMemoriesRef.current[b.id] = m;
+              memMap.set(b.id, m);
+            }
 
-            const mem =
-              meetingBotMemoriesRef.current[speaker.id] ?? createBotMemory(speaker.id);
-            meetingBotMemoriesRef.current[speaker.id] = mem;
+            // Refill priority queue wave (3-5 speakers per batch) when empty or reacting to player chat
+            if (meetingWaveQueueRef.current.length === 0 || wantsReply) {
+              const fullQueue = buildDiscussionQueue({
+                aliveBots,
+                players: cur.players,
+                roles: rolesMapRef.current,
+                memories: memMap,
+                sharedPhotos: mt.sharedPhotos,
+                chat: cur.chat,
+                callerId: mt.callerId,
+                spokenCounts: meetingSpokenCountsRef.current,
+                lastSpeakerId: meetingLastSpeakerIdRef.current ?? undefined,
+              });
+              const wave = planDiscussionWave(fullQueue, cur.players.filter((p) => p.alive).length);
+              meetingWaveQueueRef.current = wave.items;
+            }
+
+            const picked = meetingWaveQueueRef.current.shift();
+            const speaker = (picked && aliveBots.find((b) => b.id === picked.botId)) ?? aliveBots[0];
+            const reasonTag = picked?.reasonTag ?? 'general';
+            const mem = memMap.get(speaker.id) ?? createBotMemory(speaker.id);
             const botRole = rolesMapRef.current[speaker.id] ?? 'student';
             const allyNames =
               botRole === 'prankster'
@@ -2049,73 +2357,106 @@ export function App() {
                     .filter((p) => p.id !== speaker.id && rolesMapRef.current[p.id] === 'prankster')
                     .map((p) => p.name)
                 : [];
+            const latestLine = [...cur.chat].reverse().find((m) => !m.system && !m.ghostOnly);
             const recentChat = cur.chat
               .filter((m) => !m.system && !m.ghostOnly)
               .slice(-10)
               .map((m) => ({ senderName: m.senderName, text: m.text }));
-            const focusHint = wantsReply && latestLine
-              ? `${latestLine.senderName}の発言に答えて、自分の見聞や質問を返してください。`
-              : mentionedBot && latestLine
-              ? `${latestLine.senderName}に名前を呼ばれたので、返答しつつ他の人にも聞いてください。`
-              : meetingBotChatCountRef.current === 0
-              ? 'まずは自分がいた部屋と、誰を見かけたか（または見ていないか）を共有してください。'
-              : '直前の発言に触れたり、別の生存者（プレイヤー含む）にアリバイを尋ねたりして会話を進めてください。';
+            const photoEvidence = summarizePhotosForPrompt(mt.sharedPhotos);
+            const focusHint =
+              wantsReply && latestLine
+                ? `${latestLine.senderName}の発言に答えて、自分の見聞や質問を返してください。`
+                : picked?.focusHint ?? '直前の発言に触れたり、別の生存者にアリバイを尋ねたりして会話を進めてください。';
 
             meetingPendingReplyToPlayerRef.current = false;
             meetingBotDiscussInFlightRef.current = true;
             meetingBotChatCountRef.current++;
-            meetingBotChatNextAtRef.current = now + 3800 + Math.random() * 2000;
+            meetingSpokenCountsRef.current.set(
+              speaker.id,
+              (meetingSpokenCountsRef.current.get(speaker.id) ?? 0) + 1
+            );
+            // Brisk cooperative 1.6-3.1s cadence between speakers in the batch
+            meetingBotChatNextAtRef.current = now + 1600 + Math.random() * 1500;
 
-            void requestCpuDiscuss({
-              botId: speaker.id,
-              botName: speaker.name,
-              toneLabel: speaker.toneLabel ?? '丁寧',
-              botRole,
-              allyNames,
-              reason: mt.reason,
-              victimName: mt.reportedVictimName,
-              roomName: mt.reportedRoomName,
-              players: cur.players.map((p) => ({ id: p.id, name: p.name, alive: p.alive })),
-              recentChat,
-              memory: summarizeBotMemoryForPrompt(mem),
-              latestSpeakerName: latestLine?.senderName,
-              focusHint,
-            }).then((result) => {
-              meetingBotDiscussInFlightRef.current = false;
+            const emitDiscussLine = (lineText: string) => {
               const latest = syncRef.current;
               if (latest.screen !== 'meeting' || !latest.meeting) return;
-
-              if (!result.ok) {
-                setGeminiNotice(result.error);
-                if (result.status === 503 || result.status === 403 || result.code === 'GEMINI_KEY_MISSING' || result.code === 'API_KEY_INVALID') {
-                  meetingGeminiDisabledRef.current = true;
-                }
-                return;
-              }
-
-              setGeminiNotice(null);
-              const msgNow = Date.now();
               const botMsg: ChatMessage = {
                 id: makeMessageId(),
                 senderId: speaker.id,
                 senderName: speaker.name,
                 senderColor: speaker.appearance.color,
-                text: result.message,
-                timestamp: msgNow,
+                text: lineText,
+                timestamp: Date.now(),
               };
               meetingLastSpeakerIdRef.current = speaker.id;
-              // Propagate speech to every other living bot's POV memory so they detect claims/contradictions
               const roomNames = SCHOOL_ROOMS.map((r) => r.name);
               const peerList = latest.players.map((p) => ({ id: p.id, name: p.name }));
               for (const other of latest.players) {
                 if (!other.isBot || !other.alive || other.id === speaker.id) continue;
-                const om =
-                  meetingBotMemoriesRef.current[other.id] ?? createBotMemory(other.id);
+                const om = meetingBotMemoriesRef.current[other.id] ?? createBotMemory(other.id);
                 meetingBotMemoriesRef.current[other.id] = om;
-                recordBotHeardChat(om, speaker.id, speaker.name, result.message, peerList, roomNames);
+                recordBotHeardChat(om, speaker.id, speaker.name, lineText, peerList, roomNames);
               }
               commitAndBroadcast({ ...latest, chat: [...latest.chat, botMsg].slice(-60) });
-            });
+            };
+
+            const fallbackDiscuss = () =>
+              generateFallbackDiscussLine({
+                bot: speaker,
+                botRole,
+                difficulty: cur.rules.cpuDifficulty,
+                memory: mem,
+                players: cur.players,
+                sharedPhotos: mt.sharedPhotos,
+                recentChat: cur.chat,
+                reasonTag,
+                roomName: mt.reportedRoomName,
+                victimName: mt.reportedVictimName,
+              }).message;
+
+            if (meetingGeminiDisabledRef.current || isGeminiCoolingDown()) {
+              meetingBotDiscussInFlightRef.current = false;
+              setGeminiNotice('内蔵の協力AIで議論中');
+              emitDiscussLine(fallbackDiscuss());
+            } else {
+              void requestCpuDiscuss({
+                botId: speaker.id,
+                botName: speaker.name,
+                toneLabel: speaker.toneLabel ?? '丁寧',
+                cpuDifficulty: cur.rules.cpuDifficulty,
+                botRole,
+                allyNames,
+                reason: mt.reason,
+                victimName: mt.reportedVictimName,
+                roomName: mt.reportedRoomName,
+                players: cur.players.map((p) => ({ id: p.id, name: p.name, alive: p.alive })),
+                recentChat,
+                memory: summarizeBotMemoryForPrompt(mem),
+                photoEvidence,
+                latestSpeakerName: latestLine?.senderName,
+                focusHint,
+              }).then((result) => {
+                meetingBotDiscussInFlightRef.current = false;
+                if (!result.ok || !result.message) {
+                  if (!result.ok) {
+                    setGeminiNotice('内蔵の協力AIで議論中');
+                    if (
+                      result.status === 503 ||
+                      result.status === 403 ||
+                      result.code === 'GEMINI_KEY_MISSING' ||
+                      result.code === 'API_KEY_INVALID'
+                    ) {
+                      meetingGeminiDisabledRef.current = true;
+                    }
+                  }
+                  emitDiscussLine(fallbackDiscuss());
+                  return;
+                }
+                setGeminiNotice(null);
+                emitDiscussLine(result.message);
+              });
+            }
           }
         }
 
@@ -2139,12 +2480,53 @@ export function App() {
         return;
       }
 
-      // 3. VOTING -> TALLY (POV Gemini votes, 0.8s early finish, timeout abstains != skip)
+      // 3. VOTING -> TALLY (serialized Gemini votes so bots never burst 429 + cooperative fallback & remarks)
       if (mt.phase === 'voting') {
         let nextVotes = mt.votes;
+        let nextChat = cur.chat;
         let votesChanged = false;
-        if (cur.isSolo) {
+        let chatChanged = false;
+        if (isHostAuth) {
           const alive = cur.players.filter((p) => p.alive);
+          const photoEvidence = summarizePhotosForPrompt(mt.sharedPhotos);
+          const maybePushVoteRemark = (
+            bot: PlayerState,
+            chosen: string,
+            reason: string | undefined,
+            mem: BotMemory | undefined
+          ) => {
+            if (meetingBotVoteRemarkCountRef.current >= 2) return;
+            const targetName = alive.find((p) => p.id === chosen)?.name;
+            const hasStrongBasis =
+              Boolean(reason) ||
+              (chosen !== 'skip' &&
+                Boolean(
+                  mt.sharedPhotos.some(
+                    (ph) => ph.subjects.some((s) => s.isBody) && ph.subjects.some((s) => !s.isBody && s.id === chosen)
+                  ) || (mem?.suspicions[chosen]?.score ?? 0) >= 24
+                ));
+            if (!hasStrongBasis) return;
+            meetingBotVoteRemarkCountRef.current += 1;
+            const remark = generateVotingRemark({
+              bot,
+              targetId: chosen,
+              targetName,
+              reason,
+              memory: mem,
+              sharedPhotos: mt.sharedPhotos,
+            });
+            const remarkMsg: ChatMessage = {
+              id: makeMessageId(),
+              senderId: bot.id,
+              senderName: bot.name,
+              senderColor: bot.appearance.color,
+              text: remark,
+              timestamp: Date.now(),
+            };
+            nextChat = [...nextChat, remarkMsg].slice(-60);
+            chatChanged = true;
+          };
+
           for (const bot of alive) {
             if (!bot.isBot || nextVotes[bot.id] || meetingBotVoteInFlightRef.current.has(bot.id)) {
               continue;
@@ -2154,16 +2536,26 @@ export function App() {
               const botMem = meetingBotMemoriesRef.current[bot.id];
               const botRole = rolesMapRef.current[bot.id] ?? 'student';
 
-              if (meetingGeminiDisabledRef.current) {
+              // Serialize Gemini vote calls (at most 1 in-flight) to avoid upstream rate bursts
+              const canCallGemini =
+                !meetingGeminiDisabledRef.current &&
+                !isGeminiCoolingDown() &&
+                meetingBotVoteInFlightRef.current.size === 0;
+
+              if (!canCallGemini) {
                 if (!votesChanged) nextVotes = { ...nextVotes };
-                nextVotes[bot.id] = chooseBotVoteFromMemory(
+                const chosen = chooseWeightedBotVote({
                   bot,
                   botRole,
-                  botMem,
-                  alive,
-                  rolesMapRef.current
-                );
+                  difficulty: cur.rules.cpuDifficulty,
+                  memory: botMem,
+                  alivePlayers: alive,
+                  roles: rolesMapRef.current,
+                  sharedPhotos: mt.sharedPhotos,
+                });
+                nextVotes[bot.id] = chosen;
                 votesChanged = true;
+                maybePushVoteRemark(bot, chosen, undefined, botMem);
               } else {
                 meetingBotVoteInFlightRef.current.add(bot.id);
                 const allyIds =
@@ -2181,37 +2573,82 @@ export function App() {
                   botId: bot.id,
                   botName: bot.name,
                   toneLabel: bot.toneLabel ?? '丁寧',
+                  cpuDifficulty: cur.rules.cpuDifficulty,
                   botRole,
                   allyIds,
                   players: cur.players.map((p) => ({ id: p.id, name: p.name, alive: p.alive })),
                   recentChat,
                   memory: summarizeBotMemoryForPrompt(botMem ?? createBotMemory(bot.id)),
+                  photoEvidence,
                 }).then((voteRes) => {
+                  meetingBotVoteInFlightRef.current.delete(bot.id);
                   const latest = syncRef.current;
                   if (latest.screen !== 'meeting' || !latest.meeting || latest.meeting.phase !== 'voting') {
                     return;
                   }
                   if (latest.meeting.votes[bot.id] !== undefined) return;
                   let chosen = 'skip';
+                  let voteReason: string | undefined;
                   if (voteRes.ok) {
                     chosen = voteRes.targetId;
+                    voteReason = voteRes.reason;
                   } else {
-                    setGeminiNotice(voteRes.error);
                     if (voteRes.status === 503 || voteRes.status === 403) {
                       meetingGeminiDisabledRef.current = true;
                     }
-                    chosen = chooseBotVoteFromMemory(
+                    setGeminiNotice('内蔵の協力AIで投票判断中');
+                    chosen = chooseWeightedBotVote({
                       bot,
                       botRole,
-                      meetingBotMemoriesRef.current[bot.id],
-                      latest.players.filter((p) => p.alive),
-                      rolesMapRef.current
-                    );
+                      difficulty: latest.rules.cpuDifficulty,
+                      memory: meetingBotMemoriesRef.current[bot.id],
+                      alivePlayers: latest.players.filter((p) => p.alive),
+                      roles: rolesMapRef.current,
+                      sharedPhotos: latest.meeting.sharedPhotos,
+                    });
                   }
                   const updatedVotes = { ...latest.meeting.votes, [bot.id]: chosen };
                   const allDoneNow = areAllLivingVotersDone(latest.players, updatedVotes);
+                  let updatedChat = latest.chat;
+                  if (meetingBotVoteRemarkCountRef.current < 2) {
+                    const targetName = latest.players.find((p) => p.id === chosen)?.name;
+                    const mem = meetingBotMemoriesRef.current[bot.id];
+                    const hasStrongBasis =
+                      Boolean(voteReason) ||
+                      (chosen !== 'skip' &&
+                        Boolean(
+                          latest.meeting.sharedPhotos.some(
+                            (ph) =>
+                              ph.subjects.some((s) => s.isBody) &&
+                              ph.subjects.some((s) => !s.isBody && s.id === chosen)
+                          ) || (mem?.suspicions[chosen]?.score ?? 0) >= 24
+                        ));
+                    if (hasStrongBasis) {
+                      meetingBotVoteRemarkCountRef.current += 1;
+                      const remark = generateVotingRemark({
+                        bot,
+                        targetId: chosen,
+                        targetName,
+                        reason: voteReason,
+                        memory: mem,
+                        sharedPhotos: latest.meeting.sharedPhotos,
+                      });
+                      updatedChat = [
+                        ...updatedChat,
+                        {
+                          id: makeMessageId(),
+                          senderId: bot.id,
+                          senderName: bot.name,
+                          senderColor: bot.appearance.color,
+                          text: remark,
+                          timestamp: Date.now(),
+                        },
+                      ].slice(-60);
+                    }
+                  }
                   commitAndBroadcast({
                     ...latest,
+                    chat: updatedChat,
                     meeting: {
                       ...latest.meeting,
                       votes: updatedVotes,
@@ -2243,6 +2680,9 @@ export function App() {
             cur.rules.confirmEjects
           );
           schoolAudio.playDrumroll();
+          if (tally.ejectedId) {
+            window.setTimeout(() => schoolAudio.playEjectChord(), 420);
+          }
           const tallySec = 4.8;
           commitAndBroadcast({
             ...cur,
@@ -2261,9 +2701,10 @@ export function App() {
               wasTie: tally.wasTie,
             },
           });
-        } else if (votesChanged) {
+        } else if (votesChanged || chatChanged) {
           commitAndBroadcast({
             ...cur,
+            chat: nextChat,
             meeting: { ...mt, votes: nextVotes, earlyFinishAt },
           });
         }
@@ -2383,6 +2824,7 @@ export function App() {
     if (!ctx?.nearestPanelSabotageId || ctx.nearestPanelSabotageId !== cur.sabotage.id) return;
     schoolAudio.unlock();
     schoolAudio.playRepair();
+    triggerJuiceFlash('repair');
     showToast('設備を復旧しました！');
     const net = netRef.current;
     if (net && !net.isHost && !net.isSolo) {
@@ -2390,7 +2832,7 @@ export function App() {
     } else {
       commitAndBroadcast({ ...cur, sabotage: null });
     }
-  }, [commitAndBroadcast, showToast]);
+  }, [commitAndBroadcast, showToast, triggerJuiceFlash]);
 
   const handleToggleVent = useCallback(() => {
     const role = localRoleRef.current;
@@ -2433,7 +2875,8 @@ export function App() {
       if (cur.screen !== 'playing' || localRoleRef.current !== 'prankster') return;
       if (cur.sabotage || sabotageCdRef.current > 0) return;
       schoolAudio.unlock();
-      schoolAudio.playSabotage();
+      if (sabId === 'blackout') schoolAudio.playBlackoutDown();
+      else schoolAudio.playSabotage();
       setSabotageMenuOpen(false);
       setSabotageCooldown(SABOTAGE_COOLDOWN_SEC);
       const net = netRef.current;
@@ -2679,6 +3122,10 @@ export function App() {
       if (localRoleRef.current === 'scientist') {
         setVitalsBattery((b) => Math.min(SCIENTIST_VITALS_MAX_SEC, b + 6));
       }
+      if (stage === 'deliver') {
+        schoolAudio.playCarryDeliver();
+      }
+      triggerJuiceFlash('task');
       showToast(stage === 'deliver' ? '配達完了！タスクが進みました' : 'タスク完了！');
 
       if (net && !net.isHost && !net.isSolo) {
@@ -2798,11 +3245,12 @@ export function App() {
     };
   }, [handleEmergency, handleKill, handleOpenNearestTask, handleRepair, handleReport, handleTakePhoto, handleToggleVent, handleToggleVitals]);
 
-  const handleLeave = useCallback(() => {
-    schoolAudio.playTap();
+  const resetAllMatchTransientState = useCallback(() => {
     clearCountdownTimer();
     if (botReplyTimerRef.current !== null) window.clearTimeout(botReplyTimerRef.current);
-    netRef.current?.notifyClosingAndDestroy();
+    if (roleBannerTimerRef.current !== null) window.clearTimeout(roleBannerTimerRef.current);
+    if (photoToastTimerRef.current !== null) window.clearTimeout(photoToastTimerRef.current);
+    if (juiceFlashTimerRef.current !== null) window.clearTimeout(juiceFlashTimerRef.current);
     keysPressedRef.current.clear();
     joystickVecRef.current = { x: 0, y: 0 };
     setEditingBoard(false);
@@ -2811,24 +3259,66 @@ export function App() {
     setShowRoleBanner(false);
     setInVentId(null);
     setSabotageMenuOpen(false);
+    setActiveTaskModal(null);
+    setMyTasks([]);
+    myTasksRef.current = [];
+    setLocalRole('student');
+    localRoleRef.current = 'student';
+    setAllies([]);
+    alliesRef.current = [];
+    setRolesMap({});
+    rolesMapRef.current = {};
+    setKillCooldown(0);
+    setEmergencyUsesLeft(syncRef.current.rules.emergencyUses);
+    setEmergencyCooldown(0);
+    setSabotageCooldown(0);
+    setPhotoCharges(3);
+    setPhotoCooldown(0);
+    setVentCooldown(0);
+    setVentDwellLeft(null);
+    setVitalsOpen(false);
+    setVitalsBattery(SCIENTIST_VITALS_MAX_SEC);
+    setPhotos([]);
+    photosRef.current = [];
+    setPhotoStore({});
+    photoStoreRef.current = {};
+    allMatchPhotosRef.current = [];
+    photoCounterRef.current = 0;
+    setPhotoToast(null);
+    setCameraRollOpen(false);
+    setLightboxPhoto(null);
+    setCarrySway({ active: false, pct: 0, slowed: false });
+    setGeminiNotice(null);
+    setJuiceFlash(null);
+    setCurrentRoomName('中庭・時計広場');
+    meetingBotChatCountRef.current = 0;
+    meetingBotChatNextAtRef.current = 0;
+    meetingBotVoteScheduleRef.current = {};
+    meetingBotMemoriesRef.current = {};
+    meetingLastSpeakerIdRef.current = null;
+    meetingBotDiscussInFlightRef.current = false;
+    meetingBotVoteInFlightRef.current.clear();
+    meetingPendingReplyToPlayerRef.current = false;
+    meetingSpokenCountsRef.current.clear();
+    meetingWaveQueueRef.current = [];
+    meetingLastTickSecRef.current = 999;
+    schoolRendererRef.current?.resetBotMemories();
+  }, [clearCountdownTimer]);
+
+  const handleLeave = useCallback(() => {
+    schoolAudio.playTap();
+    resetAllMatchTransientState();
+    netRef.current?.notifyClosingAndDestroy();
     setHostLost(false);
     setTitleError(null);
     const fresh = createInitialState();
     syncRef.current = fresh;
     setSyncState(fresh);
-  }, [clearCountdownTimer]);
+  }, [resetAllMatchTransientState]);
 
   const handleReturnToLobby = useCallback(() => {
     schoolAudio.playTap();
-    setMapExpanded(false);
-    setShowRoleBanner(false);
-    setCustomizerOpen(false);
-    setInVentId(null);
-    setSabotageMenuOpen(false);
-    setActiveTaskModal(null);
-    setMyTasks([]);
-    keysPressedRef.current.clear();
-    joystickVecRef.current = { x: 0, y: 0 };
+    resetAllMatchTransientState();
     const cur = syncRef.current;
     const resetPlayers = layoutPlayersInLobby(
       cur.players.map((p) => ({
@@ -2837,6 +3327,8 @@ export function App() {
         moving: false,
         alive: true,
         carryingTaskId: null,
+        bubbleText: undefined,
+        bubbleUntil: undefined,
       })),
       false
     );
@@ -2848,9 +3340,12 @@ export function App() {
       sabotage: null,
       meeting: null,
       gameOver: null,
+      tasksCompleted: 0,
+      tasksTotal: 0,
+      chat: [makeSystemMessage('ロビーに戻りました。設定を調整して再戦できます！')],
       players: resetPlayers,
     });
-  }, [commitAndBroadcast]);
+  }, [commitAndBroadcast, resetAllMatchTransientState]);
 
   const handleMeetingChat = useCallback(
     (rawText: string, ghostOnly?: boolean) => {
@@ -2877,7 +3372,7 @@ export function App() {
         timestamp: Date.now(),
         ghostOnly: isGhostMsg,
       };
-      if (!isGhostMsg && cur.isSolo && cur.meeting?.phase === 'discussion') {
+      if (!isGhostMsg && (netRef.current?.isHost ?? cur.isSolo) && cur.meeting?.phase === 'discussion') {
         const roomNames = SCHOOL_ROOMS.map((r) => r.name);
         const peerList = cur.players.map((p) => ({ id: p.id, name: p.name }));
         for (const bot of cur.players) {
@@ -2887,6 +3382,10 @@ export function App() {
           recordBotHeardChat(mem, me.id, me.name, clean, peerList, roomNames);
         }
         meetingPendingReplyToPlayerRef.current = true;
+        meetingBotChatNextAtRef.current = Math.min(
+          meetingBotChatNextAtRef.current,
+          Date.now() + 700 + Math.random() * 600
+        );
       }
       commitAndBroadcast({ ...cur, chat: [...cur.chat, msg].slice(-60) });
     },
@@ -2901,20 +3400,31 @@ export function App() {
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#111722] select-none">
-      {syncState.screen === 'title' ? (
-        <TitleScreen
-          defaultName="あかね"
-          muted={muted}
-          busy={busy}
-          errorText={titleError}
-          onToggleMute={handleToggleMute}
-          onCreateRoom={handleCreateRoom}
-          onJoinRoom={handleJoinRoom}
-          onPlaySolo={handlePlaySolo}
-          onClearError={() => setTitleError(null)}
+      {juiceFlash && (
+        <div
+          className={`pointer-events-none fixed inset-0 z-[70] anim-juice-flash ${
+            juiceFlash === 'repair'
+              ? 'bg-[#6ba38d]/55'
+              : 'bg-[#f5ce52]/40'
+          }`}
         />
+      )}
+      {syncState.screen === 'title' ? (
+        <div key="screen-title" className="h-full w-full anim-screen">
+          <TitleScreen
+            defaultName="あかね"
+            muted={muted}
+            busy={busy}
+            errorText={titleError}
+            onToggleMute={handleToggleMute}
+            onCreateRoom={handleCreateRoom}
+            onJoinRoom={handleJoinRoom}
+            onPlaySolo={handlePlaySolo}
+            onClearError={() => setTitleError(null)}
+          />
+        </div>
       ) : isInWorld ? (
-        <div className="relative h-full w-full overflow-hidden">
+        <div key="screen-world" className="relative h-full w-full overflow-hidden anim-screen">
           <canvas
             ref={schoolCanvasRef}
             className="block h-full w-full"
@@ -3141,6 +3651,8 @@ export function App() {
             onStartCountdown={handleStartCountdown}
             onCancelCountdown={handleCancelCountdown}
             onQuickEnterSchool={handleQuickEnterSchool}
+            onAddCpu={handleAddCpu}
+            onRemoveCpu={handleRemoveCpu}
             onSendChat={handleSendChat}
             onLeave={handleLeave}
           />

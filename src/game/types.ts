@@ -315,10 +315,22 @@ export interface PrivateRolePacket {
   mapId: MapId;
 }
 
+export interface BotSyncEntry {
+  id: string;
+  x: number;
+  y: number;
+  facing: number;
+  moving: boolean;
+  carryingTaskId?: string | null;
+  bubbleText?: string;
+  bubbleUntil?: number;
+}
+
 export type NetMessage =
   | { type: 'join_request'; name: string; appearance: PlayerAppearance }
   | { type: 'join_reject'; reason: string }
   | { type: 'state_sync'; state: PublicSyncState }
+  | { type: 'bots_sync'; bots: BotSyncEntry[] }
   | { type: 'role_assign'; packet: PrivateRolePacket }
   | {
       type: 'player_move';

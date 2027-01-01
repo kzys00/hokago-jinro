@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Volume2, VolumeX, Users, LogIn, User, X } from 'lucide-react';
+import { Users, LogIn, User, X } from 'lucide-react';
+import { SoundControl } from './SoundControl';
 import { normalizeRoomCode } from '../game/rules';
 
 interface Props {
@@ -328,16 +329,10 @@ export const TitleScreen: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* BOTTOM RIGHT: Compact Sound Toggle */}
-      <button
-        type="button"
-        onClick={onToggleMute}
-        aria-label={muted ? 'サウンドをオンにする' : 'サウンドをミュートにする'}
-        className="fixed bottom-4 right-4 z-20 glass-panel-soft h-10 px-3.5 rounded-md flex items-center gap-2 text-xs font-medium text-[#f1efea] hover:bg-[#242e40] transition-colors cursor-pointer whitespace-nowrap"
-      >
-        {muted ? <VolumeX className="h-4 w-4 text-[#d4655a]" /> : <Volume2 className="h-4 w-4 text-[#f5ce52]" />}
-        <span>{muted ? 'OFF' : 'ON'}</span>
-      </button>
+      {/* BOTTOM RIGHT: Sound volume slider & mute popover */}
+      <div className="fixed bottom-4 right-4 z-20">
+        <SoundControl placement="up" onMutedChange={(m) => { if (m !== muted) onToggleMute(); }} />
+      </div>
 
       {/* Entry Modal (Nickname / 6-char Room Code) */}
       {modalMode && (

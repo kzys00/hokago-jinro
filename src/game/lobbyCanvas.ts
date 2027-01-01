@@ -8,6 +8,7 @@ import {
 } from './rules';
 import { CachedPatterns, buildCachedPatterns } from './textures';
 import { drawStudentCharacter } from './characterRenderer';
+import { schoolAudio } from './audio';
 import {
   BOARD_H,
   BOARD_W,
@@ -255,11 +256,12 @@ export class LobbyClassroomRenderer {
       LOBBY_COLLIDERS
     );
 
-    // Subtle chalk-dust footstep puffs when walking
+    // Subtle chalk-dust footstep puffs + soft wooden floor footsteps when walking
     if (this.localKin.moving) {
       this.stepAccum += dt * (4.8 + this.localKin.speedRatio * 3.8);
       if (this.stepAccum >= 1) {
         this.stepAccum -= 1;
+        schoolAudio.playFootstep('wood', this.localKin.speedRatio * 0.85);
         this.puffs.push({
           x: this.localKin.x + (Math.random() - 0.5) * 10,
           y: this.localKin.y + 1,

@@ -1,5 +1,6 @@
 import {
   BodyEvidence,
+  BotSyncEntry,
   CarryVisualId,
   LobbyRules,
   PlayerState,
@@ -78,6 +79,7 @@ export interface SchoolCanvasSnapshot {
   inVentId: string | null;
   pausedInput?: boolean;
   isSolo: boolean;
+  isHostAuthority?: boolean;
   taskAssignments?: PlayerTaskProgress[];
 }
 
@@ -123,6 +125,7 @@ export interface SchoolCanvasCallbacks {
   onBotRepair?: (botId: string, sabotageId: SabotageId) => void;
   onBotPhoto?: (photographerId: string, capture: CapturedEvidenceResult) => void;
   onCarrySwayChange?: (state: { active: boolean; pct: number; slowed: boolean }) => void;
+  onHostBotsSync?: (bots: BotSyncEntry[]) => void;
 }
 
 export interface MinimapTaskMarker {
@@ -257,6 +260,8 @@ export class SchoolWorldRenderer {
   private botPhotoCount = 0;
   private botMemories = new Map<string, BotMemory>();
   private botObserveTimer = 0;
+  private remoteBotTargets = new Map<string, BotSyncEntry>();
+  private lastBotsSyncMs = 0;
   private reagentSway: ReagentSwayState = { pct: 0, slowTimerSec: 0, warned: false };
   private lastSwayReportMs = 0;
   private swayWasActive = false;
@@ -303,7 +308,11 @@ export class SchoolWorldRenderer {
 
     this.syncBots(initial.players);
 
-    for (let i = 0; i < 42; i++) {
+    const isMobilePerf =
+      typeof window !== 'undefined' &&
+      (window.innerWidth < 768 || window.matchMedia?.('(pointer: coarse)').matches);
+    const dustCount = isMobilePerf ? 22 : 42;
+    for (let i = 0; i < dustCount; i++) {
       this.dust.push({
         x: Math.random() * 1440,
         y: Math.random() * 900,
@@ -569,6 +578,14 @@ export class SchoolWorldRenderer {
     this.botObserveTimer = 0;
   }
 
+  /** Applies lightweight host-authoritative bot positions on non-host room clients. */
+  public applyRemoteBotsSync(bots: BotSyncEntry[]) {
+    if (this.snap.isHostAuthority ?? this.snap.isSolo) return;
+    for (const entry of bots) {
+      this.remoteBotTargets.set(entry.id, entry);
+    }
+  }
+
   private getActiveLockedDoorIds(): Set<string> {
     if (this.snap.sabotage?.id !== 'door_lock' || !this.snap.sabotage.lockedDoorIds) {
       return new Set();
@@ -778,7 +795,7 @@ export class SchoolWorldRenderer {
 
   private syncBots(players: PlayerState[]) {
     const activeBotIds = new Set<string>();
-    const isAuthority = this.snap.isSolo; // Multiplayer bots can be synced by host later
+    const isAuthority = this.snap.isHostAuthority ?? this.snap.isSolo;
 
     for (const p of players) {
       if (!p.isBot) continue;
@@ -871,14 +888,16 @@ export class SchoolWorldRenderer {
       bot.taskStage = null;
     }
 
-    // 2. Active sabotage: crew bots occasionally rally to repair panel
+    const isAuthority = this.snap.isHostAuthority ?? this.snap.isSolo;
+
+    // 2. Active sabotage: cooperative crew bots rally reliably to repair panel
     if (
       !destRoomId &&
       isCrew &&
-      this.snap.isSolo &&
+      isAuthority &&
       this.snap.sabotage &&
       this.snap.sabotage.id !== 'door_lock' &&
-      Math.random() < (role === 'engineer' ? 0.65 : 0.35)
+      Math.random() < (role === 'engineer' ? 0.92 : 0.72)
     ) {
       const panels = SABOTAGE_PANELS.filter((pn) => pn.sabotageId === this.snap.sabotage!.id);
       if (panels.length > 0) {
@@ -911,7 +930,7 @@ export class SchoolWorldRenderer {
     if (
       !destRoomId &&
       role === 'engineer' &&
-      this.snap.isSolo &&
+      isAuthority &&
       bot.ventCooldown <= 0 &&
       Math.random() < 0.35
     ) {
@@ -942,7 +961,7 @@ export class SchoolWorldRenderer {
     }
 
     // 6. Prankster bots sometimes stalk isolated crew targets
-    if (!destRoomId && role === 'prankster' && this.snap.isSolo && Math.random() < 0.58) {
+    if (!destRoomId && role === 'prankster' && isAuthority && Math.random() < 0.58) {
       const targets = this.snap.players.filter(
         (p) => p.alive && p.id !== bot.id && this.snap.roles?.[p.id] !== 'prankster'
       );
@@ -955,8 +974,20 @@ export class SchoolWorldRenderer {
       }
     }
 
+    // 6b. Cooperative buddy patrol: crew bots frequently group near teammates/player for real alibis
+    if (!destRoomId && isCrew && Math.random() < 0.42) {
+      const buddies = this.snap.players.filter((p) => p.alive && p.id !== bot.id);
+      if (buddies.length > 0) {
+        const buddy = buddies[Math.floor(Math.random() * buddies.length)];
+        const pos = this.getLivePlayerPosition(buddy);
+        destX = pos.x + (Math.random() - 0.5) * 76;
+        destY = pos.y + (Math.random() - 0.5) * 58;
+        destRoomId = getRoomAt(pos.x, pos.y).id;
+      }
+    }
+
     // 7. Crew bots head to real implemented tasks (including carry pickups!)
-    if (!destRoomId && isCrew && Math.random() < 0.72) {
+    if (!destRoomId && isCrew && Math.random() < 0.82) {
       const eligible = getEligibleTasksForMap(this.snap.rules.mapId);
       if (eligible.length > 0) {
         const taskDef = eligible[Math.floor(Math.random() * eligible.length)];
@@ -1095,6 +1126,14 @@ export class SchoolWorldRenderer {
       this.stepAccum += dt * (5.2 + this.localKin.speedRatio * 3.8);
       if (this.stepAccum >= 1) {
         this.stepAccum -= 1;
+        const rn = room.name || '';
+        const surface: 'wood' | 'tile' | 'sand' =
+          /グラウンド|校庭|中庭|庭|砂|プール|屋上|トラック|テニス|コート|正門/.test(rn)
+            ? 'sand'
+            : /廊下|昇降口|トイレ|洗面|廊|ロビー|ラウンジ|階段|玄関|ホール|食堂|理科|保健/.test(rn)
+            ? 'tile'
+            : 'wood';
+        schoolAudio.playFootstep(surface, this.localKin.speedRatio);
         this.puffs.push({
           x: this.localKin.x + (Math.random() - 0.5) * 10,
           y: this.localKin.y + 1,
@@ -1173,13 +1212,14 @@ export class SchoolWorldRenderer {
       if (bot.waitTimer > 0) {
         bot.waitTimer -= dt;
         // Finish repairing a sabotage panel if a crew bot waited at it
+        const isAuthorityNow = this.snap.isHostAuthority ?? this.snap.isSolo;
         if (
           bot.repairTargetSabotageId &&
-          this.snap.isSolo &&
+          isAuthorityNow &&
           this.snap.sabotage?.id === bot.repairTargetSabotageId
         ) {
           bot.repairTimer += dt;
-          if (bot.repairTimer >= 2.2) {
+          if (bot.repairTimer >= 1.9) {
             const fixedId = bot.repairTargetSabotageId;
             bot.repairTargetSabotageId = null;
             bot.repairTimer = 0;
@@ -1265,15 +1305,16 @@ export class SchoolWorldRenderer {
         );
       }
 
-      // ── Solo AI Behaviors (Prankster kills / sabotages & Living body reports) ──
-      if (!this.snap.isSolo || !this.snap.roles) continue;
+      // ── Host-Authoritative AI Behaviors (works in BOTH Solo and Online Rooms) ──
+      const isAuthorityNow = this.snap.isHostAuthority ?? this.snap.isSolo;
+      if (!isAuthorityNow || !this.snap.roles) continue;
       const role = this.snap.roles[bot.id] ?? 'student';
 
-      // 1. Living crew noticing an unreported reflection-sheet body triggers report!
+      // 1. Living crew noticing an unreported reflection-sheet body triggers report promptly!
       if (role !== 'prankster' && this.botReportCooldown <= 0 && this.snap.bodies.length > 0) {
-        const spotted = findNearestBody(bot.kin.x, bot.kin.y, this.snap.bodies, 148);
-        if (spotted && isTargetVisible(bot.kin.x, bot.kin.y - 16, spotted.x, spotted.y - 12, 160, SCHOOL_VISION_SEGMENTS)) {
-          this.botReportCooldown = 5;
+        const spotted = findNearestBody(bot.kin.x, bot.kin.y, this.snap.bodies, 185);
+        if (spotted && isTargetVisible(bot.kin.x, bot.kin.y - 16, spotted.x, spotted.y - 12, 195, SCHOOL_VISION_SEGMENTS)) {
+          this.botReportCooldown = 2.5;
           this.callbacks.onBotReport?.(bot.id, spotted.id);
           return;
         }
@@ -1371,6 +1412,35 @@ export class SchoolWorldRenderer {
         }
       }
     }
+
+    // Broadcast lightweight bot coordinates to remote clients (~8Hz) when hosting an online room
+    const isAuthoritySync = this.snap.isHostAuthority ?? this.snap.isSolo;
+    const nowMs = performance.now();
+    if (
+      isAuthoritySync &&
+      !this.snap.isSolo &&
+      this.bots.size > 0 &&
+      this.callbacks.onHostBotsSync &&
+      nowMs - this.lastBotsSyncMs >= 125
+    ) {
+      this.lastBotsSyncMs = nowMs;
+      const syncList: BotSyncEntry[] = [];
+      for (const bot of this.bots.values()) {
+        const pState = playerById.get(bot.id);
+        if (!pState || !pState.alive) continue;
+        syncList.push({
+          id: bot.id,
+          x: Math.round(bot.kin.x),
+          y: Math.round(bot.kin.y),
+          facing: bot.kin.facing,
+          moving: bot.kin.moving,
+          carryingTaskId: bot.carryingTaskId,
+        });
+      }
+      if (syncList.length > 0) {
+        this.callbacks.onHostBotsSync(syncList);
+      }
+    }
   }
 
   private updateRemoteSmoothing(dt: number) {
@@ -1380,24 +1450,30 @@ export class SchoolWorldRenderer {
     for (const p of this.snap.players) {
       if (p.id === this.snap.localPlayerId || (p.isBot && this.bots.has(p.id))) continue;
       activeIds.add(p.id);
+      const botTarget = p.isBot ? this.remoteBotTargets.get(p.id) : undefined;
+      const tx = botTarget ? botTarget.x : p.x;
+      const ty = botTarget ? botTarget.y : p.y;
+      const tfacing = botTarget ? botTarget.facing : p.facing;
+      const tmoving = botTarget ? botTarget.moving : p.moving;
+
       let s = this.remoteSmooth.get(p.id);
       if (!s) {
-        s = { x: p.x, y: p.y, facing: p.facing, moving: p.moving, walkPhase: Math.random() * 6 };
+        s = { x: tx, y: ty, facing: tfacing, moving: tmoving, walkPhase: Math.random() * 6 };
         this.remoteSmooth.set(p.id, s);
       } else {
-        const dx = p.x - s.x;
-        const dy = p.y - s.y;
+        const dx = tx - s.x;
+        const dy = ty - s.y;
         const dist = Math.hypot(dx, dy);
         if (dist > 340) {
-          s.x = p.x;
-          s.y = p.y;
+          s.x = tx;
+          s.y = ty;
         } else {
           s.x += dx * alpha;
           s.y += dy * alpha;
         }
-        s.moving = p.moving || dist > 2.2;
+        s.moving = tmoving || dist > 2.2;
         if (s.moving) s.walkPhase += dt * 9.6;
-        s.facing = p.facing;
+        s.facing = tfacing;
       }
     }
 

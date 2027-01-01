@@ -2,13 +2,35 @@
  * Procedural Web Audio synthesizer (zero external audio files).
  * Phase 1 provides crisp UI feedback, chalk taps, school chime, and 10s countdown cues.
  */
+const VOLUME_STORAGE_KEY = 'schoolwolf_sfx_volume';
+const MUTE_STORAGE_KEY = 'schoolwolf_sfx_muted';
+
 class SchoolAudioEngine {
   private ctx: AudioContext | null = null;
   private muted = false;
   private volume = 0.55;
+  private lastFootstepMs = 0;
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      try {
+        const rawVol = window.localStorage.getItem(VOLUME_STORAGE_KEY);
+        if (rawVol !== null && rawVol.trim() !== '') {
+          const savedVol = Number(rawVol);
+          if (Number.isFinite(savedVol) && savedVol >= 0 && savedVol <= 1) {
+            this.volume = savedVol;
+          }
+        }
+        const savedMute = window.localStorage.getItem(MUTE_STORAGE_KEY);
+        if (savedMute === '1') this.muted = true;
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }
 
   private ensureContext(): AudioContext | null {
-    if (this.muted || typeof window === 'undefined') return null;
+    if (this.muted || this.volume <= 0.001 || typeof window === 'undefined') return null;
     if (!this.ctx) {
       const AC =
         window.AudioContext ||
@@ -32,6 +54,13 @@ class SchoolAudioEngine {
 
   public setMuted(m: boolean) {
     this.muted = m;
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(MUTE_STORAGE_KEY, m ? '1' : '0');
+      } catch {
+        // ignore
+      }
+    }
   }
 
   public isMuted(): boolean {
@@ -40,6 +69,21 @@ class SchoolAudioEngine {
 
   public setVolume(v: number) {
     this.volume = Math.max(0, Math.min(1, v));
+    if (this.volume > 0 && this.muted) {
+      this.muted = false;
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(VOLUME_STORAGE_KEY, String(this.volume));
+        window.localStorage.setItem(MUTE_STORAGE_KEY, this.muted ? '1' : '0');
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public getVolume(): number {
+    return this.volume;
   }
 
   public playTap() {
@@ -760,12 +804,198 @@ class SchoolAudioEngine {
       return;
     }
 
-    if (name === 'error') {
+    if (name === 'error' || name === 'swipe_fail') {
       this.playError();
       return;
     }
 
+    if (name === 'gear_click') {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(380 + (param % 6) * 45, now);
+      osc.frequency.exponentialRampToValueAtTime(170, now + 0.032);
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 1100;
+      gain.gain.setValueAtTime(0.07 * this.volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.038);
+      osc.connect(filter).connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.042);
+      return;
+    }
+
+    if (name === 'paper_align') {
+      const len = Math.floor(ctx.sampleRate * 0.055);
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.sin((i / len) * Math.PI) * 0.18;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(1750, now);
+      filter.frequency.exponentialRampToValueAtTime(2400, now + 0.05);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.08 * this.volume, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.058);
+      src.connect(filter).connect(gain).connect(ctx.destination);
+      src.start(now);
+      return;
+    }
+
     this.playTap();
+  }
+
+  /** Very subtle wooden tick on desktop hover over primary buttons. */
+  public playHover() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(760, now);
+    osc.frequency.exponentialRampToValueAtTime(920, now + 0.024);
+    gain.gain.setValueAtTime(0.02 * this.volume, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.026);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.03);
+  }
+
+  /** Surface-aware footsteps synced to walk cycle (wood / tile / sand). */
+  public playFootstep(surface: 'wood' | 'tile' | 'sand' = 'wood', speedRatio = 1) {
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (nowMs - this.lastFootstepMs < 155) return;
+    this.lastFootstepMs = nowMs;
+
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const vol = Math.max(0.45, Math.min(1.15, speedRatio)) * this.volume;
+
+    if (surface === 'wood') {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      const pitch = 132 + Math.random() * 24;
+      osc.frequency.setValueAtTime(pitch, now);
+      osc.frequency.exponentialRampToValueAtTime(58, now + 0.055);
+      gain.gain.setValueAtTime(0.075 * vol, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.062);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.065);
+      return;
+    }
+
+    if (surface === 'tile') {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(290 + Math.random() * 55, now);
+      osc.frequency.exponentialRampToValueAtTime(110, now + 0.038);
+      gain.gain.setValueAtTime(0.055 * vol, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.048);
+      return;
+    }
+
+    // sand / outdoor ground
+    const len = Math.floor(ctx.sampleRate * 0.055);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      data[i] = (Math.random() * 2 - 1) * (1 - i / len) * 0.22;
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = 820 + Math.random() * 260;
+    filter.Q.value = 1.2;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.08 * vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.058);
+    src.connect(filter).connect(gain).connect(ctx.destination);
+    src.start(now);
+  }
+
+  /** Warm satisfying thump + chime when delivering a carried item. */
+  public playCarryDeliver() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const thump = ctx.createOscillator();
+    const tGain = ctx.createGain();
+    thump.type = 'triangle';
+    thump.frequency.setValueAtTime(180, now);
+    thump.frequency.exponentialRampToValueAtTime(75, now + 0.08);
+    tGain.gain.setValueAtTime(0.14 * this.volume, now);
+    tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+    thump.connect(tGain).connect(ctx.destination);
+    thump.start(now);
+    thump.stop(now + 0.1);
+
+    [523.25, 659.25, 783.99].forEach((f, i) => {
+      const t = now + 0.06 + i * 0.065;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(f, t);
+      gain.gain.setValueAtTime(0.1 * this.volume, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.27);
+    });
+  }
+
+  /** Power-down pitch drop when blackout sabotage strikes. */
+  public playBlackoutDown() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(420, now);
+    osc.frequency.exponentialRampToValueAtTime(52, now + 0.65);
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(1800, now);
+    filter.frequency.exponentialRampToValueAtTime(160, now + 0.65);
+    gain.gain.setValueAtTime(0.14 * this.volume, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.7);
+    osc.connect(filter).connect(gain).connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.72);
+  }
+
+  /** Somber low chord when someone is ejected (100-sheet reflection room). */
+  public playEjectChord() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    [130.81, 155.56, 196.0, 233.08].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = i === 0 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(freq, now);
+      osc.frequency.linearRampToValueAtTime(freq * 0.96, now + 1.05);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime((i === 0 ? 0.13 : 0.08) * this.volume, now + 0.08);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 1.2);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 1.25);
+    });
   }
 }
 
